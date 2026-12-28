@@ -58,17 +58,36 @@ function event() {
   return { addListener(fn) { listeners.push(fn); },
     emit(...args) { return Promise.all(listeners.map(fn => fn(...args))); } };
 }
-async function extension({ fetch, WebSocket, storedConnected = false } = {}) {
-  const time = clock(), sent = [], storage = { chrometunnel_connected: storedConnected };
+async function extension({ fetch, WebSocket, storedConnected = false, sessionRules = new Map(), nativeAvailable = { value: true } } = {}) {
+  const time = clock(), sent = [], storage = { chrometunnel_connected: storedConnected }, localStore = {};
   const port = { postMessage: msg => sent.push(plain(msg)), onMessage: event(), onDisconnect: event() };
   let connects = 0;
   const chrome = {
     alarms: { create() {}, onAlarm: event() },
-    runtime: { onStartup: event(), onInstalled: event(),
-      connectNative() { connects++; return port; } },
+    webRequest: { onBeforeRequest: event(), onHeadersReceived: event() },
+    runtime: { id: 'chrometunnel-test', onStartup: event(), onInstalled: event(), onMessage: event(),
+      connectNative() {
+        connects++;
+        if (!nativeAvailable.value) throw new Error('Specified native messaging host not found.');
+        return port;
+      } },
+    declarativeNetRequest: {
+      sessionRules,
+      async getSessionRules() { return [...sessionRules.values()]; },
+      async updateSessionRules({ removeRuleIds = [], addRules = [] }) {
+        for (const id of removeRuleIds) sessionRules.delete(id);
+        for (const rule of addRules) sessionRules.set(rule.id, rule);
+      },
+    },
     storage: { session: {
       async get() { return { ...storage }; },
       async set(value) { Object.assign(storage, value); },
+    }, local: {
+      async get(keys) {
+        const names = typeof keys === 'string' ? [keys] : Object.keys(keys || {});
+        return Object.fromEntries(names.filter(name => name in localStore).map(name => [name, localStore[name]]));
+      },
+      async set(value) { Object.assign(localStore, value); },
     } },
   };
   const context = vm.createContext({
@@ -79,7 +98,7 @@ async function extension({ fetch, WebSocket, storedConnected = false } = {}) {
   const filename = path.join(root, 'extension/background.js');
   vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
   await flush();
-  return { context, time, sent, port, chrome, storage,
+  return { context, time, sent, port, chrome, storage, local: localStore, nativeAvailable,
     get connects() { return connects; },
     call: (name, ...args) => context[name](...args),
     get: expression => vm.runInContext(expression, context) };
@@ -109,6 +128,7 @@ class FakeSocket extends EventEmitter {
   write(data) { this.writes.push(Buffer.from(data)); return true; }
   end(data) { if (data) this.write(data); this.ended = true; }
   destroy() { this.destroyed = true; this.emit('close'); }
+  setTimeout() { return this; }
   unshift() {}
 }
 module.exports = { root, quiet, plain, flush, deferred, clock, load, extension, FakeWebSocket, FakeSocket };

@@ -6,6 +6,7 @@ const {
   applyCorsResponseHeaders,
 } = require("../../core/cors");
 const pac = require("../pac");
+const { applyBackpressure } = require("../../core/backpressure");
 
 function attach(server, { relayToExtension }) {
   server.on("request", (req, res) => {
@@ -77,13 +78,14 @@ function attach(server, { relayToExtension }) {
           method: req.method,
           headers: req.headers,
           bodyBuffer,
-          onResponseStart: (start) => {
+          onResponseStart: (start, flow) => {
             streamed = true;
+            res.once("close", () => flow.cancel());
             writeHttpStreamStart(res, start, context);
           },
-          onResponseChunk: (chunk) => {
+          onResponseChunk: (chunk, flow) => {
             if (!res.destroyed && !res.writableEnded && chunk.length > 0) {
-              res.write(chunk);
+              applyBackpressure(res, flow, res.write(chunk));
             }
           },
           onResponseEnd: () => {

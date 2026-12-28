@@ -69,12 +69,12 @@ test('HTTPS CONNECT verifies temporary CA and returns valid chunked response', a
 test('HTTPS content-length POST preserves binary request body', async t => {
   let body;
   const p = await proxy(t, async (url, opts) => { body = Buffer.from(opts.body); return new Response('ok'); });
-  await tlsRequest(t, p, 'POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 3\r\n\r\nabc');
+  await tlsRequest(t, p, 'POST / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc');
   assert.equal(body.toString(), 'abc');
 });
 test('HTTPS HEAD response has no data chunks or terminating chunk', async t => {
   const p = await proxy(t, async () => new Response(null, { status: 200 }));
-  const raw = await tlsRequest(t, p, 'HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\n');
+  const raw = await tlsRequest(t, p, 'HEAD / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n');
   assert.doesNotMatch(raw, /transfer-encoding/i); assert.equal(raw.split('\r\n\r\n')[1], '');
 });
 test('generated DNS certificate verifies against CA, matches hostname and is cached', () => {

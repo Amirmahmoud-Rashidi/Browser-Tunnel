@@ -4,6 +4,8 @@ const tls = require("tls");
 const parser = require("./parser");
 const { logFailedRequest } = require("../../failure-logger");
 const { isCorsPreflight, buildCorsPreflightHeaders } = require("../../core/cors");
+const { applyBackpressure } = require("../../core/backpressure");
+const { serializeHeaders } = require("../../core/headers");
 
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -121,6 +123,18 @@ function handleTunnel(socket, initialBuffer, target, options) {
     upgrades,
   } = options;
 
+  // handleConnection removes its error listener once the tunnel starts. Keep
+  // one for the tunnel's lifetime: an unhandled socket 'error' is fatal to the host.
+  socket.on("error", (err) => {
+    logFailedRequest({
+      source: "socks5-socket",
+      url: `tcp://${target.authority}`,
+      reason: err.message,
+      phase: "tunnel",
+    });
+    socket.destroy();
+  });
+
   function startTls(firstChunk) {
     if (firstChunk && firstChunk.length > 0) {
       socket.unshift(firstChunk);
@@ -134,12 +148,24 @@ function handleTunnel(socket, initialBuffer, target, options) {
       return;
     }
 
+    // Clients that resolve names locally send an IP as the SOCKS target but
+    // still expect the host name from SNI. Certificate and authority follow SNI.
+    let sniName = null;
     let tlsSocket;
     try {
       tlsSocket = new tls.TLSSocket(socket, {
         isServer: true,
         key: cert.keyPem,
         cert: cert.certPem,
+        SNICallback: (servername, callback) => {
+          sniName = servername;
+          try {
+            const leaf = getCertificateForHost(servername);
+            callback(null, tls.createSecureContext({ key: leaf.keyPem, cert: leaf.certPem }));
+          } catch (err) {
+            callback(err);
+          }
+        },
       });
     } catch (err) {
       socket.destroy();
@@ -149,6 +175,15 @@ function handleTunnel(socket, initialBuffer, target, options) {
     const tlsState = { phase: "handshake" };
     tlsSocket.on("secure", () => {
       tlsState.phase = "idle";
+      const authority = sniName ? `${sniName}:${target.port}` : target.authority;
+      handleDecryptedHttpStream(
+        tlsSocket,
+        authority,
+        socket,
+        relayToExtension,
+        tlsState,
+        upgrades
+      );
     });
     tlsSocket.on("error", (err) => {
       logFailedRequest({
@@ -158,15 +193,6 @@ function handleTunnel(socket, initialBuffer, target, options) {
         phase: tlsState.phase,
       });
     });
-
-    handleDecryptedHttpStream(
-      tlsSocket,
-      target.authority,
-      socket,
-      relayToExtension,
-      tlsState,
-      upgrades
-    );
   }
 
   if (target.port === 443) {
@@ -321,13 +347,14 @@ function handlePlainStream(socket, initialChunk, target, options) {
           method,
           headers,
           bodyBuffer,
-          onResponseStart(start) {
+          onResponseStart(start, flow) {
             started = true;
+            socket.once("close", () => flow.cancel());
             writePlainStreamStart(socket, start, context);
           },
-          onResponseChunk(chunk) {
+          onResponseChunk(chunk, flow) {
             if (!socket.destroyed && chunk.length > 0) {
-              socket.write(chunk);
+              applyBackpressure(socket, flow, socket.write(chunk));
             }
           },
           onResponseEnd() {
@@ -387,9 +414,7 @@ function writePlainStreamStart(socket, start, context) {
   headers["connection"] = "close";
 
   const statusLine = `HTTP/1.1 ${status} ${statusText}`.trimEnd();
-  const headerLines = Object.entries(headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join("\r\n");
+  const headerLines = serializeHeaders(headers);
   socket.write(`${statusLine}\r\n${headerLines}\r\n\r\n`);
 }
 
@@ -417,9 +442,7 @@ function writePlainResult(socket, result, context) {
   const statusLine = `HTTP/1.1 ${result.status || 200} ${
     result.statusText || ""
   }`.trimEnd();
-  const headerLines = Object.entries(headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join("\r\n");
+  const headerLines = serializeHeaders(headers);
 
   socket.write(`${statusLine}\r\n${headerLines}\r\n\r\n`);
   socket.end(responseBody);

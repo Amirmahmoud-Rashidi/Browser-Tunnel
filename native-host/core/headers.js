@@ -9,4 +9,10 @@ function stripHopByHop(headers = {}) {
   }
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !hop.has(name.toLowerCase())));
 }
-module.exports = { stripHopByHop };
+// Repeated fields such as Set-Cookie arrive as arrays and need one line per value.
+function serializeHeaders(headers) {
+  return Object.entries(headers)
+    .flatMap(([name, value]) => (Array.isArray(value) ? value : [value]).map((item) => `${name}: ${item}`))
+    .join("\r\n");
+}
+module.exports = { stripHopByHop, serializeHeaders };

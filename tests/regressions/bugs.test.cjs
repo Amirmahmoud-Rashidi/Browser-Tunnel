@@ -2,7 +2,9 @@
 // No skip/todo/expected-failure switch: fixing production turns each test green.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
+const net = require('node:net');
+const tls = require('node:tls');
 const { load, clock, extension, FakeWebSocket, FakeSocket, flush } = require('../helpers/harness.cjs');
 const { sendChunked, createChunkReassembler } = require('../../native-host/chunking');
 const frames = require('../../native-host/protocols/ws/ws-frames');
@@ -86,7 +88,7 @@ test('BUG-10 stale session connected flag must not permanently suppress reconnec
 });
 test('BUG-11 HTTPS CONNECT must preserve the target nondefault port', async t => {
   const p = await proxy(t);
-  await tlsRequest(t, p, 'GET /api HTTP/1.1\r\nHost: example.test:8443\r\n\r\n', 'example.test:8443');
+  await tlsRequest(t, p, 'GET /api HTTP/1.1\r\nHost: example.test:8443\r\nConnection: close\r\n\r\n', 'example.test:8443');
   assert.equal(p.jobs[0].url, 'https://example.test:8443/api');
 });
 test('BUG-12 HTTPS chunked POST must parse body without throwing or silently truncating', async () => {
@@ -131,4 +133,82 @@ test('BUG-16 newly accepted but silent WS session must start its idle watchdog',
   relay.handleExtensionResponse({ id: jobs[0].id, wsAccepted: true }); await p;
   time.advance(120001);
   assert.equal(events.filter(event => event.kind === 'close').length, 1, 'idle deadline is never armed until first inbound message');
+});
+async function waitUntil(predicate, ms = 2000) {
+  const deadline = Date.now() + ms;
+  while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+}
+async function socks5Connect(t, p, host, port) {
+  const raw = net.connect(p.port, '127.0.0.1');
+  t.after(() => raw.destroy());
+  await once(raw, 'connect');
+  raw.write(Buffer.from([0x05, 0x01, 0x00]));
+  await once(raw, 'data');
+  const address = net.isIP(host) === 4
+    ? Buffer.from([0x01, ...host.split('.').map(Number)])
+    : Buffer.concat([Buffer.from([0x03, host.length]), Buffer.from(host)]);
+  raw.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), address, Buffer.from([port >> 8, port & 0xff])]));
+  await once(raw, 'data');
+  return raw;
+}
+test('BUG-17 WSS upgrade inside a SOCKS5 tunnel must reach the WebSocket relay', async t => {
+  const p = await proxy(t);
+  const raw = await socks5Connect(t, p, 'example.test', 443);
+  const client = tls.connect({ socket: raw, servername: 'example.test', ca: p.cert.caCertPem, rejectUnauthorized: true });
+  t.after(() => client.destroy());
+  await once(client, 'secureConnect');
+  client.write('GET /chat HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n');
+  await waitUntil(() => p.jobs.some(job => job.kind === 'ws-open'));
+  assert.ok(p.jobs.some(job => job.kind === 'ws-open'), 'WSS upgrade over SOCKS5 never reached the WebSocket relay');
+});
+test('BUG-18 client reset on a SOCKS5 plain HTTP tunnel must not escape as an uncaught error', async t => {
+  const p = await proxy(t, () => new Promise((_, reject) => setTimeout(() => reject(new Error('upstream still pending')), 500)));
+  const uncaught = [];
+  const onUncaught = err => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+  t.after(() => process.off('uncaughtException', onUncaught));
+  const raw = await socks5Connect(t, p, 'example.test', 80);
+  raw.write('GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n');
+  await waitUntil(() => p.jobs.length === 1);
+  raw.resetAndDestroy();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(uncaught.map(err => err.code), []);
+});
+test('BUG-19 HTTPS over a SOCKS5 IP target must present a certificate for the SNI host name', async t => {
+  const p = await proxy(t);
+  const raw = await socks5Connect(t, p, '93.184.216.34', 443);
+  const client = tls.connect({ socket: raw, servername: 'example.test', ca: p.cert.caCertPem, rejectUnauthorized: true });
+  t.after(() => client.destroy());
+  await once(client, 'secureConnect');
+  client.write('GET /api HTTP/1.1\r\nHost: example.test\r\n\r\n');
+  await waitUntil(() => p.jobs.length === 1);
+  assert.equal(p.jobs[0].url, 'https://example.test/api');
+});
+test('BUG-20 Cookie header from the browser client must reach the target through extension fetch', async () => {
+  const seen = [];
+  const e = await extension({ fetch: async (url, options = {}) => {
+    // Models the browser: `cookie` is forbidden in fetch(), and only a DNR session
+    // rule scoped to this extension's XHR/fetch requests can set it.
+    const headers = Object.fromEntries(Object.entries(options.headers || {})
+      .filter(([name]) => name.toLowerCase() !== 'cookie'));
+    for (const { condition, action } of e.chrome.declarativeNetRequest.sessionRules.values()) {
+      if (new RegExp(condition.regexFilter).test(url) && condition.initiatorDomains.includes(e.chrome.runtime.id)
+        && condition.resourceTypes.includes('xmlhttprequest')) {
+        for (const h of action.requestHeaders) headers[h.header] = h.value;
+      }
+    }
+    seen.push({ url, headers });
+    return { status: 200, statusText: 'OK', headers: new Map(), body: null };
+  } });
+  await e.port.onMessage.emit({ id: 'cookie', url: 'https://example.test/account', method: 'GET', headers: { cookie: 'sid=abc' } });
+  await flush();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].headers.cookie, 'sid=abc', 'client Cookie header did not reach the target');
+  assert.equal(e.chrome.declarativeNetRequest.sessionRules.size, 0, 'cookie rule must be removed once fetch resolves');
+});
+test('BUG-21 cookie rules left by a previous service worker must be cleared at startup', async () => {
+  const sessionRules = new Map([[7, { id: 7, condition: { requestDomains: ['example.test'] }, action: {} }]]);
+  await extension({ sessionRules });
+  await flush();
+  assert.equal(sessionRules.size, 0, 'stale rule would keep injecting cookies after restart');
 });

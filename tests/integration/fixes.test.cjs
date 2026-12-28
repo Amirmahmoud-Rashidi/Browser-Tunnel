@@ -48,7 +48,7 @@ for (const [name, fields, body] of [
     const p = await proxy(t);
     const raw = await tlsRequest(t, p, `POST / HTTP/1.1\r\nHost: example.test\r\n${fields}\r\n\r\n${body}`);
     assert.match(raw, /^HTTP\/1.1 400/); assert.equal(p.jobs.length, 0);
-    const next = await tlsRequest(t, p, 'GET /ok HTTP/1.1\r\nHost: example.test\r\n\r\n');
+    const next = await tlsRequest(t, p, 'GET /ok HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n');
     assert.match(next, /^HTTP\/1.1 200/);
   });
 }

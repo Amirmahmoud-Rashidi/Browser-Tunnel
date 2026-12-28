@@ -103,6 +103,16 @@ const leafCertCache = new Map();
 const MAX_LEAF_CERTS = 500;
 let serialCounter = 0;
 
+// Shared leaf key: per-host RSA keygen blocks the event loop; the key stays in memory.
+let leafKey = null;
+function getLeafKey() {
+  if (!leafKey) {
+    const keys = pki.rsa.generateKeyPair(2048);
+    leafKey = { publicKey: keys.publicKey, keyPem: pki.privateKeyToPem(keys.privateKey) };
+  }
+  return leafKey;
+}
+
 /**
  * Returns { keyPem, certPem } for the given hostname, signed by our local
  * CA. Generated once per hostname per process run and cached in memory.
@@ -112,10 +122,10 @@ function getCertificateForHost(hostname) {
     return leafCertCache.get(hostname);
   }
 
-  const keys = pki.rsa.generateKeyPair(2048);
+  const leaf = getLeafKey();
   const cert = pki.createCertificate();
 
-  cert.publicKey = keys.publicKey;
+  cert.publicKey = leaf.publicKey;
   cert.serialNumber = `${Date.now()}${String(++serialCounter).padStart(4, "0")}`;
   cert.validity.notBefore = new Date();
   cert.validity.notAfter = new Date();
@@ -141,7 +151,7 @@ function getCertificateForHost(hostname) {
   cert.sign(ca.key, forge.md.sha256.create());
 
   const result = {
-    keyPem: pki.privateKeyToPem(keys.privateKey),
+    keyPem: leaf.keyPem,
     certPem: pki.certificateToPem(cert),
   };
 

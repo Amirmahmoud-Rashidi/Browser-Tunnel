@@ -12,6 +12,14 @@
 
 const NATIVE_HOST_NAME = "local.chrometunnel.host";
 const SESSION_KEY_CONNECTED = "chrometunnel_connected";
+const SETTINGS_KEY = "chrometunnel_settings";
+const DEFAULT_SETTINGS = Object.freeze({ listening: true, route: "chrome", port: 8765 });
+const ROUTES = new Set(["chrome", "direct"]);
+const LOG_NAMES = new Set(["requests", "host", "folder"]);
+let hostState = null;
+let hostError = null;
+const pendingRequests = new Map();
+let nextRequestId = 1;
 
 // Wire helpers mirror native-host/chunking.js.
 const CHUNK_THRESHOLD_BYTES = 800 * 1024;
@@ -102,6 +110,156 @@ function isStreamingContentType(value) {
   return ["text/event-stream", "application/x-ndjson", "application/json-seq"].includes(type);
 }
 
+function withoutHeader(headers, name) {
+  return Object.fromEntries(
+    Object.entries(headers || {}).filter(([key]) => key.toLowerCase() !== name)
+  );
+}
+
+// fetch() drops the forbidden `cookie` request header and WebSocket has no header API,
+// so the client's Cookie is set by a session DNR rule. The rule covers only this
+// extension's request to one URL and type, and is removed once the request has left
+// the browser. Requests with the same URL and cookie share it.
+const cookieRules = new Map(); // "type url" -> rule
+let nextCookieRuleId = 1;
+
+// Rules left by a previous service worker must not keep injecting cookies.
+const sessionRulesReset = chrome.declarativeNetRequest.getSessionRules()
+  .then((rules) => chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: rules.map((rule) => rule.id),
+  }))
+  .catch((err) => console.warn("Could not clear stale cookie rules:", err));
+
+// DNR rules match by pattern, so one rule per URL keeps differing cookies on one host independent.
+function exactUrlFilter(href) {
+  return `^${href.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
+}
+
+async function acquireCookieRule(url, cookie, resourceType) {
+  const href = new URL(url).href;
+  const key = `${resourceType} ${href}`;
+  let rule = cookieRules.get(key);
+  while (rule && rule.cookie !== cookie) {
+    await rule.released;
+    rule = cookieRules.get(key);
+  }
+  if (rule) {
+    rule.count += 1;
+    try {
+      await rule.ready;
+    } catch (err) {
+      await releaseCookieRule(rule);
+      throw err;
+    }
+    return rule;
+  }
+
+  let done;
+  const released = new Promise((resolve) => { done = resolve; });
+  const id = nextCookieRuleId++;
+  rule = { key, cookie, id, count: 1, released, done, ready: null };
+  cookieRules.set(key, rule);
+  rule.ready = (async () => {
+    await sessionRulesReset;
+    await chrome.declarativeNetRequest.updateSessionRules({
+      addRules: [{
+        id,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [{ header: "cookie", operation: "set", value: cookie }],
+        },
+        condition: {
+          regexFilter: exactUrlFilter(href),
+          initiatorDomains: [chrome.runtime.id],
+          resourceTypes: [resourceType],
+        },
+      }],
+    });
+  })();
+  try {
+    await rule.ready;
+  } catch (err) {
+    if (cookieRules.get(key) === rule) cookieRules.delete(key);
+    await releaseCookieRule(rule).catch(() => {});
+    throw err;
+  }
+  return rule;
+}
+
+async function releaseCookieRule(rule) {
+  rule.count -= 1;
+  if (rule.count > 0) return;
+  if (cookieRules.get(rule.key) === rule) cookieRules.delete(rule.key);
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [rule.id] });
+  } finally {
+    rule.done();
+  }
+}
+
+// Set-Cookie is hidden from fetch() and WebSocket, so webRequest reads it for this
+// extension's requests. A call is matched to its request by method and URL the first
+// time webRequest reports it; two identical requests in flight could swap cookies.
+const EXTENSION_ORIGIN = `chrome-extension://${chrome.runtime.id}`;
+const COOKIE_CAPTURE_WAIT_MS = 500;
+const EXTENSION_REQUEST_FILTER = { urls: ["<all_urls>"], types: ["xmlhttprequest", "websocket", "other"] };
+const pendingCaptures = [];
+const capturesByRequest = new Map(); // webRequest requestId -> capture
+
+function beginCapture(method, href) {
+  let notify;
+  const seen = new Promise((resolve) => { notify = resolve; });
+  const capture = {
+    key: `${String(method).toUpperCase()} ${href}`,
+    requestId: null,
+    headersSeen: false,
+    cookies: [],
+    seen,
+    notify,
+  };
+  pendingCaptures.push(capture);
+  return capture;
+}
+
+function endCapture(capture) {
+  const index = pendingCaptures.indexOf(capture);
+  if (index !== -1) pendingCaptures.splice(index, 1);
+  if (capture.requestId !== null) capturesByRequest.delete(capture.requestId);
+}
+
+// webRequest can report the response after fetch() resolves, so wait briefly for it.
+async function collectSetCookies(capture) {
+  if (capture.requestId !== null && !capture.headersSeen) {
+    let timer;
+    const grace = new Promise((resolve) => { timer = setTimeout(resolve, COOKIE_CAPTURE_WAIT_MS); });
+    await Promise.race([capture.seen, grace]);
+    clearTimeout(timer);
+  }
+  endCapture(capture);
+  return [...capture.cookies];
+}
+
+chrome.webRequest.onBeforeRequest.addListener((details) => {
+  if (details.initiator !== EXTENSION_ORIGIN) return;
+  const key = `${details.method} ${details.url}`;
+  const capture = pendingCaptures.find((c) => c.requestId === null && c.key === key);
+  if (!capture) return;
+  capture.requestId = details.requestId;
+  capturesByRequest.set(details.requestId, capture);
+}, EXTENSION_REQUEST_FILTER);
+
+// Redirect hops share one requestId, so the Set-Cookie of every hop is kept.
+chrome.webRequest.onHeadersReceived.addListener((details) => {
+  const capture = capturesByRequest.get(details.requestId);
+  if (!capture) return;
+  for (const { name, value } of details.responseHeaders || []) {
+    if (name.toLowerCase() === "set-cookie") capture.cookies.push(value);
+  }
+  capture.headersSeen = true;
+  capture.notify();
+}, EXTENSION_REQUEST_FILTER, ["responseHeaders", "extraHeaders"]);
+
 // Detect intent BEFORE fetch(), because response Content-Type arrives too late
 // to choose the response-header deadline. Do not classify every chunked HTTP
 // transfer (downloads, JSON, etc.) as an application stream.
@@ -142,6 +300,10 @@ let connectInFlight = false;
 
 const pendingResponses = [];
 const MAX_PENDING_RESPONSES = 200;
+// Requests whose buffered messages overflowed while offline; each gets one error on reconnect.
+const pendingFailures = new Map();
+// In-flight responses by request id, targeted by native pause, resume, and cancel.
+const activeResponses = new Map();
 
 const MAX_CONCURRENT_FETCHES = 6;
 let activeFetchCount = 0;
@@ -174,11 +336,16 @@ function startFetchTask(entry) {
       continue;
     }
     activeFetchCount++;
-    entry.task().finally(() => {
+    // Body streaming is bounded by relay backpressure, so an open body must not hold a slot.
+    let released = false;
+    const releaseSlot = () => {
+      if (released) return;
+      released = true;
       activeFetchCount--;
       const next = fetchQueue.shift();
       if (next) startFetchTask(next);
-    });
+    };
+    entry.task(releaseSlot).finally(releaseSlot);
     return;
   }
 }
@@ -205,7 +372,7 @@ function closeBrowserSocket(ws, { code, reason } = {}) {
   }
 }
 
-function handleWebSocketOpen(message) {
+async function handleWebSocketOpen(message) {
   const { id, url, headers = {} } = message;
 
   if (typeof WebSocket === "undefined") {
@@ -236,6 +403,33 @@ function handleWebSocketOpen(message) {
     return;
   }
 
+  // Registered before any await, so a client close during Cookie setup still reaches the socket.
+  const session = { ws: null, closeOnOpen: null, releaseCookie: null };
+  wsSessions.set(id, session);
+  const capture = beginCapture("GET", parsed.href);
+  const endHandshake = () => {
+    const release = session.releaseCookie;
+    session.releaseCookie = null;
+    if (release) release();
+    endCapture(capture);
+  };
+
+  const cookie = getHeader(headers, "cookie");
+  if (cookie) {
+    try {
+      const rule = await acquireCookieRule(url, cookie, "websocket");
+      session.releaseCookie = () => releaseCookieRule(rule).catch(() => {});
+    } catch (err) {
+      endHandshake();
+      wsSessions.delete(id);
+      sendToNative({
+        id,
+        wsError: `Failed to set WebSocket cookie: ${err && err.message ? err.message : err}`,
+      });
+      return;
+    }
+  }
+
   // Pass through subprotocols if the client sent one.
   const subprotocols = headers["sec-websocket-protocol"];
   let ws;
@@ -252,21 +446,21 @@ function handleWebSocketOpen(message) {
       ws = new WebSocket(url);
     }
   } catch (err) {
+    endHandshake();
+    wsSessions.delete(id);
     sendToNative({
       id,
       wsError: `Failed to construct WebSocket: ${err && err.message ? err.message : err}`,
     });
     return;
   }
-
-  // Hold a reference so a CONNECTING WebSocket survives between turns
-  // and so we can call close() on it if the client closed first.
-  const session = { ws, closeOnOpen: null };
-  wsSessions.set(id, session);
+  session.ws = ws;
 
   ws.binaryType = "arraybuffer"; // Keep binary and text event delivery in order.
 
   ws.onopen = () => {
+    const setCookies = [...capture.cookies];
+    endHandshake();
     // Report accepted. The native host writes the 101 to the client and
     // starts relaying bytes in both directions.
     //
@@ -275,7 +469,9 @@ function handleWebSocketOpen(message) {
     // browser pipeline that fetch() also uses. The browser will reject
     // non-101 handshakes by firing onerror before onopen ever fires,
     // so the absence of an "error" means a successful 101.
-    sendToNative({ id, wsAccepted: true, headers: ws.protocol ? { "sec-websocket-protocol": ws.protocol } : {} });
+    const acceptedHeaders = ws.protocol ? { "sec-websocket-protocol": ws.protocol } : {};
+    if (setCookies.length > 0) acceptedHeaders["set-cookie"] = setCookies;
+    sendToNative({ id, wsAccepted: true, headers: acceptedHeaders });
     if (session.closeOnOpen) {
       try {
         closeBrowserSocket(ws, session.closeOnOpen);
@@ -323,6 +519,7 @@ function handleWebSocketOpen(message) {
   };
 
   ws.onerror = (event) => {
+    endHandshake();
     // We can't read the actual error reason from the service-worker
     // side — browsers intentionally hide that. Report a generic
     // message; details are only visible in the chrome://extensions
@@ -337,6 +534,7 @@ function handleWebSocketOpen(message) {
   };
 
   ws.onclose = (event) => {
+    endHandshake();
     if (wsSessions.has(id)) {
       const code = typeof event.code === "number" ? event.code : 1005;
       const reason = typeof event.reason === "string" ? event.reason : "";
@@ -354,6 +552,105 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 chrome.runtime.onStartup.addListener(ensureConnected);
 chrome.runtime.onInstalled.addListener(ensureConnected);
+
+// ---- Settings and popup ---------------------------------------------------
+function isValidPort(value) {
+  return Number.isInteger(value) && value >= 1024 && value <= 65535;
+}
+
+async function loadSettings() {
+  const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] || {};
+  return {
+    listening: typeof stored.listening === "boolean" ? stored.listening : DEFAULT_SETTINGS.listening,
+    route: ROUTES.has(stored.route) ? stored.route : DEFAULT_SETTINGS.route,
+    port: isValidPort(stored.port) ? stored.port : DEFAULT_SETTINGS.port,
+  };
+}
+
+function sendControl(message) {
+  if (!port) return false;
+  try {
+    port.postMessage(message);
+    return true;
+  } catch (err) {
+    console.error("[chrometunnel] control send failed:", err);
+    return false;
+  }
+}
+
+// Resolves with the host reply that carries the same id; times out so the popup never hangs.
+function askHost(control, fields = {}, timeoutMs = 5000) {
+  if (!port) return Promise.resolve({ ok: false, error: "Chrome native host is not connected." });
+  const id = `ctl-${nextRequestId++}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingRequests.delete(id);
+      resolve({ ok: false, error: "The native host did not reply." });
+    }, timeoutMs);
+    pendingRequests.set(id, { resolve, timer });
+    if (!sendControl({ id, control, ...fields })) {
+      clearTimeout(timer);
+      pendingRequests.delete(id);
+      resolve({ ok: false, error: "Could not send the request to the native host." });
+    }
+  });
+}
+
+function handleControlReply(message) {
+  const entry = pendingRequests.get(message.id);
+  if (entry) {
+    clearTimeout(entry.timer);
+    pendingRequests.delete(message.id);
+    entry.resolve(message);
+  } else if (message.ok === false) {
+    hostError = message.error;
+  }
+  if (message.ok === true) hostError = null;
+}
+
+async function sendSettingsToHost() {
+  sendControl({ control: "setSettings", ...(await loadSettings()) });
+}
+
+async function currentState() {
+  return { settings: await loadSettings(), host: hostState, error: hostError, connected: port !== null };
+}
+
+async function handlePopupMessage(message) {
+  if (message.type === "setSettings") {
+    const next = await loadSettings();
+    if (typeof message.listening === "boolean") next.listening = message.listening;
+    if (ROUTES.has(message.route)) next.route = message.route;
+    if (message.port !== undefined) {
+      if (!isValidPort(message.port)) return { ...(await currentState()), error: "Port must be between 1024 and 65535." };
+      next.port = message.port;
+    }
+    const reply = await askHost("setSettings", next);
+    if (!reply.ok) return { ...(await currentState()), error: reply.error };
+    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    hostState = reply.state || hostState;
+    hostError = null;
+  } else if (message.type === "listPorts") {
+    const reply = await askHost("listPorts");
+    return reply.ok ? { busy: reply.busy, current: reply.current } : { error: reply.error };
+  } else if (message.type === "checkPort") {
+    if (!isValidPort(message.port)) return { error: "Port must be between 1024 and 65535." };
+    const reply = await askHost("checkPort", { port: message.port });
+    return reply.ok ? { port: reply.port, free: reply.free, ours: reply.ours } : { error: reply.error };
+  } else if (message.type === "openLog") {
+    if (!LOG_NAMES.has(message.name)) return { error: "Unknown log." };
+    const reply = await askHost("openLog", { name: message.name });
+    if (!reply.ok) return { ...(await currentState()), error: reply.error };
+  } else if (message.type !== "getState") {
+    return { error: "Unknown message." };
+  }
+  return currentState();
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  handlePopupMessage(message || {}).then(sendResponse, (err) => sendResponse({ error: String(err) }));
+  return true;
+});
 
 // ---- Native messaging connection ----------------------------------------
 async function ensureConnected() {
@@ -387,20 +684,24 @@ function connect() {
       err ? err.message : ""
     );
     port = null;
+    hostState = null;
     chrome.storage.session.set({ [SESSION_KEY_CONNECTED]: false });
     setTimeout(ensureConnected, 2000);
   });
 
   console.log("[chrometunnel] connected to native host:", NATIVE_HOST_NAME);
   flushPendingResponses();
+  sendSettingsToHost();
 }
 
 function flushPendingResponses() {
-  if (pendingResponses.length === 0) return;
+  if (pendingResponses.length === 0 && pendingFailures.size === 0) return;
   console.log(
     `[chrometunnel] flushing ${pendingResponses.length} buffered response(s) after reconnect`
   );
   const toSend = pendingResponses.splice(0, pendingResponses.length);
+  for (const [id, error] of pendingFailures) toSend.push({ id, stream: "error", error });
+  pendingFailures.clear();
   for (const message of toSend) sendToNative(message);
 }
 
@@ -408,6 +709,15 @@ function flushPendingResponses() {
 async function handleNativeMessage(message) {
   if (!message || typeof message !== "object") {
     console.warn("[chrometunnel] ignoring malformed message:", message);
+    return;
+  }
+
+  if (message.control === "state") {
+    hostState = message.state;
+    return;
+  }
+  if (message.control === "reply") {
+    handleControlReply(message);
     return;
   }
 
@@ -436,7 +746,7 @@ async function handleNativeMessage(message) {
     const session = wsSessions.get(id);
     const { payload, isBinary, kind } = message.wsSend;
     const bytes = base64ToUint8Array(payload || "");
-    if (session.ws.readyState === WebSocket.OPEN) {
+    if (session.ws && session.ws.readyState === WebSocket.OPEN) {
       try {
         // The host answers control pings locally. Never turn them into data.
         if (kind !== "ping" && kind !== "pong") {
@@ -453,11 +763,10 @@ async function handleNativeMessage(message) {
     const session = wsSessions.get(id);
     const { code, reason } = message.wsClose || {};
     try {
-      if (session.ws.readyState === WebSocket.OPEN) {
+      if (session.ws && session.ws.readyState === WebSocket.OPEN) {
         closeBrowserSocket(session.ws, { code, reason });
-      } else if (session.ws.readyState === WebSocket.CONNECTING) {
-        // Will be closed by the ws.onopen / ws.onerror path. We can
-        // remember the intent and apply on open.
+      } else if (!session.ws || session.ws.readyState === WebSocket.CONNECTING) {
+        // Applied on open, or once the WebSocket is created after Cookie setup.
         session.closeOnOpen = {
           code: typeof code === "number" ? code : 1000,
           reason: typeof reason === "string" ? reason : "",
@@ -470,6 +779,11 @@ async function handleNativeMessage(message) {
   }
 
   if (id && (message.wsSend || message.wsClose)) return;
+
+  if (id && message.flow) {
+    handleFlowControl(id, message.flow);
+    return;
+  }
 
   if (!url) {
     sendToNative({ id, error: "Missing 'url' in request message." });
@@ -495,16 +809,20 @@ async function handleNativeMessage(message) {
   // are sent only on phase changes, not as heartbeats that could hide a stall.
   sendToNative({ id, progress: "queued", requestType, timeoutMs: QUEUE_TIMEOUT_MS });
 
-  runWithConcurrencyLimit(async () => {
-    const fetchStartedAt = Date.now();
+  runWithConcurrencyLimit(async (releaseSlot) => {
+    let fetchStartedAt = Date.now();
     const queueMs = fetchStartedAt - receivedAt;
     let policy = REQUEST_TIMEOUTS[requestType];
     let headersMs = null;
     const controller = new AbortController();
+    const flow = { paused: false, cancelled: false, wake: null, controller };
+    activeResponses.set(id, flow);
     let timeoutHandle = null;
     let timeoutMs = policy.headersMs;
     let timeoutPhase = "waiting for response headers";
     let streamStarted = false;
+    let capture = null;
+    let cookieRule = null;
 
     function armTimeout(ms, phase) {
       if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -513,29 +831,42 @@ async function handleNativeMessage(message) {
       timeoutHandle = setTimeout(() => controller.abort(), ms);
     }
 
-    armTimeout(policy.headersMs, "waiting for response headers");
-    sendToNative({
-      id, progress: "fetching", requestType, timeoutMs: policy.headersMs, queueMs,
-    });
-
     try {
+      // Redirects stay on "follow": redirect "manual" returns an opaqueredirect that hides Location.
       const fetchOptions = {
         method: method || "GET",
-        headers: headers || {},
+        headers: withoutHeader(headers, "cookie"),
         signal: controller.signal,
       };
 
       if (body) fetchOptions.body = base64ToUint8Array(body);
 
+      // Waiting on another request's cookie rule is not response time, so the budget starts after it.
+      const cookie = getHeader(headers, "cookie");
+      if (cookie) cookieRule = await acquireCookieRule(url, cookie, "xmlhttprequest");
       // The response-header budget starts when this fetch starts, so time in
       // the queue cannot consume the stream's larger startup allowance.
-      const response = await fetch(url, fetchOptions);
+      fetchStartedAt = Date.now();
+      armTimeout(policy.headersMs, "waiting for response headers");
+      sendToNative({
+        id, progress: "fetching", requestType, timeoutMs: policy.headersMs, queueMs,
+      });
+      capture = beginCapture(fetchOptions.method, new URL(url).href);
+      let response;
+      try {
+        response = await fetch(url, fetchOptions);
+      } finally {
+        if (cookieRule) await releaseCookieRule(cookieRule);
+      }
       headersMs = Date.now() - fetchStartedAt;
+      releaseSlot();
+      const setCookies = await collectSetCookies(capture);
 
       const responseHeaders = {};
       for (const [key, value] of response.headers.entries()) {
         responseHeaders[key] = value;
       }
+      if (setCookies.length > 0) responseHeaders["set-cookie"] = setCookies;
 
       // Servers may reveal a stream only in their response. This upgrades body
       // timeouts; only request-side hints can extend the earlier header wait.
@@ -570,8 +901,16 @@ async function handleNativeMessage(message) {
       const reader = response.body.getReader();
 
       while (true) {
+        if (flow.paused) {
+          // Client backpressure is not server silence, so the body deadline is suspended.
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+          while (flow.paused && !flow.cancelled) await waitForFlowChange(flow);
+          if (flow.cancelled) return;
+          armTimeout(policy.idleMs, "waiting for next response chunk");
+        }
         const { done, value } = await reader.read();
         if (done) break;
+        if (flow.cancelled) return;
 
         if (value && value.byteLength > 0) {
           armTimeout(policy.idleMs, "waiting for next response chunk");
@@ -590,6 +929,7 @@ async function handleNativeMessage(message) {
       sendToNative({ id, stream: "end" });
     } catch (err) {
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (flow.cancelled) return;
 
       const aborted =
         controller.signal.aborted || (err && err.name === "AbortError");
@@ -609,6 +949,10 @@ async function handleNativeMessage(message) {
       } else {
         sendToNative({ id, error: errorMessage });
       }
+    } finally {
+      activeResponses.delete(id);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (capture) endCapture(capture);
     }
   }, () => {
     sendToNative({
@@ -619,15 +963,41 @@ async function handleNativeMessage(message) {
   });
 }
 
+function handleFlowControl(id, action) {
+  const flow = activeResponses.get(id);
+  if (!flow) return;
+  if (action === "pause") flow.paused = true;
+  else if (action === "resume") flow.paused = false;
+  else if (action === "cancel") {
+    flow.cancelled = true;
+    flow.paused = false;
+    flow.controller.abort();
+  } else return;
+  const wake = flow.wake;
+  flow.wake = null;
+  if (wake) wake();
+}
+
+function waitForFlowChange(flow) {
+  return new Promise((resolve) => { flow.wake = resolve; });
+}
+
 function bufferPendingMessage(message) {
+  if (pendingFailures.has(message.id)) return;
   pendingResponses.push(message);
-  if (pendingResponses.length > MAX_PENDING_RESPONSES) {
-    const dropped = pendingResponses.shift();
-    console.error(
-      "[chrometunnel] pending response buffer full, dropping oldest:",
-      dropped && dropped.id
-    );
+  while (pendingResponses.length > MAX_PENDING_RESPONSES) {
+    failOfflineResponse(pendingResponses[0].id);
   }
+}
+
+// Dropping one message would hand the client a silently incomplete body, so the whole response fails.
+function failOfflineResponse(id) {
+  for (let i = pendingResponses.length - 1; i >= 0; i--) {
+    if (pendingResponses[i].id === id) pendingResponses.splice(i, 1);
+  }
+  pendingFailures.set(id, "Response failed: native port was disconnected and the extension buffer was full.");
+  console.error("[chrometunnel] pending response buffer full, failing request:", id);
+  handleFlowControl(id, "cancel");
 }
 
 function sendToNative(message) {

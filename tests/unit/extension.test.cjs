@@ -22,7 +22,8 @@ test('native ping and invalid request return deterministic responses without fet
   const e = await extension();
   await e.port.onMessage.emit({ id: 'ping', ping: true });
   await e.port.onMessage.emit({ id: 'bad' }); await e.port.onMessage.emit(null);
-  assert.equal(e.sent[0].pong, true); assert.match(e.sent[1].error, /Missing 'url'/);
+  const replies = e.sent.filter(m => !m.control);
+  assert.equal(replies[0].pong, true); assert.match(replies[1].error, /Missing 'url'/);
 });
 test('binary POST body and streamed response preserve every byte', async () => {
   let input;
@@ -33,8 +34,9 @@ test('binary POST body and streamed response preserve every byte', async () => {
   await e.port.onMessage.emit({ ...job, method: 'POST', body: 'AID/' }); await flush();
   assert.deepEqual([...input.options.body], [0, 128, 255]);
   assert.equal(input.options.method, 'POST');
-  assert.deepEqual(e.sent.map(m => m.progress || m.stream), ['queued', 'fetching', 'start', 'data', 'end']);
-  assert.equal(e.sent[2].status, 201); assert.equal(e.sent[3].body, 'AID/');
+  const replies = e.sent.filter(m => !m.control);
+  assert.deepEqual(replies.map(m => m.progress || m.stream), ['queued', 'fetching', 'start', 'data', 'end']);
+  assert.equal(replies[2].status, 201); assert.equal(replies[3].body, 'AID/');
   assert.equal(e.time.timers.size, 0);
 });
 test('HEAD / 204 completes without waiting for a body', async () => {
