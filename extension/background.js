@@ -323,11 +323,16 @@ function startFetchTask(entry) {
       continue;
     }
     activeFetchCount++;
-    entry.task().finally(() => {
+    // Body streaming is bounded by relay backpressure, so an open body must not hold a slot.
+    let released = false;
+    const releaseSlot = () => {
+      if (released) return;
+      released = true;
       activeFetchCount--;
       const next = fetchQueue.shift();
       if (next) startFetchTask(next);
-    });
+    };
+    entry.task(releaseSlot).finally(releaseSlot);
     return;
   }
 }
@@ -681,7 +686,7 @@ async function handleNativeMessage(message) {
   // are sent only on phase changes, not as heartbeats that could hide a stall.
   sendToNative({ id, progress: "queued", requestType, timeoutMs: QUEUE_TIMEOUT_MS });
 
-  runWithConcurrencyLimit(async () => {
+  runWithConcurrencyLimit(async (releaseSlot) => {
     const fetchStartedAt = Date.now();
     const queueMs = fetchStartedAt - receivedAt;
     let policy = REQUEST_TIMEOUTS[requestType];
@@ -729,6 +734,7 @@ async function handleNativeMessage(message) {
         if (cookieRule) await releaseCookieRule(cookieRule);
       }
       headersMs = Date.now() - fetchStartedAt;
+      releaseSlot();
       const setCookies = await collectSetCookies(capture);
 
       const responseHeaders = {};
