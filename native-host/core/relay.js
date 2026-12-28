@@ -23,6 +23,9 @@ const MAX_EXTENSION_TIMEOUT_MS = 300_000;
 const WS_HANDSHAKE_TIMEOUT_MS = 45_000;
 const WS_IDLE_TIMEOUT_MS = 120_000;
 
+// A client that stops reading this long fails its response instead of holding an extension fetch slot.
+const PAUSE_LIMIT_MS = 120_000;
+
 function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   const pending = new Map();
   // Live WebSocket sessions, keyed by id. Each holds the long-lived
@@ -48,6 +51,8 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   }
 
   function armInactivityTimer(id, entry, waitMs = timeoutMs) {
+    entry.waitMs = waitMs;
+    if (entry.paused) return;
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       if (!pending.has(id)) return;
@@ -70,12 +75,51 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   function callStreamHandler(id, entry, handler, arg) {
     if (typeof handler !== "function") return true;
     try {
-      handler(arg);
+      handler(arg, entry.flow);
       return true;
     } catch (err) {
       failEntry(id, entry, err);
       return false;
     }
+  }
+
+  // Client backpressure: pause while the client socket is full, resume on drain,
+  // cancel when the client leaves. Pause and cancel tell the extension to stop reading.
+  function sendFlow(id, action) {
+    try { sendToExtension({ id, flow: action }); } catch { /* extension gone; its request times out */ }
+  }
+
+  function pauseResponse(id) {
+    const entry = pending.get(id);
+    if (!entry || entry.paused) return false;
+    entry.paused = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      if (!pending.has(id)) return;
+      sendFlow(id, "cancel");
+      const err = new Error(`Client did not read the response for ${PAUSE_LIMIT_MS}ms.`);
+      err.code = "CLIENT_BACKPRESSURE_TIMEOUT";
+      failEntry(id, entry, err);
+    }, PAUSE_LIMIT_MS);
+    sendFlow(id, "pause");
+    return true;
+  }
+
+  function resumeResponse(id) {
+    const entry = pending.get(id);
+    if (!entry || !entry.paused) return;
+    entry.paused = false;
+    sendFlow(id, "resume");
+    armInactivityTimer(id, entry, entry.waitMs);
+  }
+
+  function cancelResponse(id) {
+    const entry = pending.get(id);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    pending.delete(id);
+    sendFlow(id, "cancel");
+    entry.resolve({ id, streamed: true, cancelled: true });
   }
 
   function handleExtensionResponse(message) {
@@ -188,11 +232,18 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
         resolve,
         reject,
         timer: null,
+        paused: false,
+        waitMs: timeoutMs,
         phase: "bridge",
         requestType: null,
         onResponseStart,
         onResponseChunk,
         onResponseEnd,
+        flow: {
+          pause: () => pauseResponse(id),
+          resume: () => resumeResponse(id),
+          cancel: () => cancelResponse(id),
+        },
       };
       pending.set(id, entry);
       armInactivityTimer(id, entry);

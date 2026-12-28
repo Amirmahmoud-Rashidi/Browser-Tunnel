@@ -224,6 +224,10 @@ let connectInFlight = false;
 
 const pendingResponses = [];
 const MAX_PENDING_RESPONSES = 200;
+// Requests whose buffered messages overflowed while offline; each gets one error on reconnect.
+const pendingFailures = new Map();
+// In-flight responses by request id, targeted by native pause, resume, and cancel.
+const activeResponses = new Map();
 
 const MAX_CONCURRENT_FETCHES = 6;
 let activeFetchCount = 0;
@@ -478,11 +482,13 @@ function connect() {
 }
 
 function flushPendingResponses() {
-  if (pendingResponses.length === 0) return;
+  if (pendingResponses.length === 0 && pendingFailures.size === 0) return;
   console.log(
     `[chrometunnel] flushing ${pendingResponses.length} buffered response(s) after reconnect`
   );
   const toSend = pendingResponses.splice(0, pendingResponses.length);
+  for (const [id, error] of pendingFailures) toSend.push({ id, stream: "error", error });
+  pendingFailures.clear();
   for (const message of toSend) sendToNative(message);
 }
 
@@ -553,6 +559,11 @@ async function handleNativeMessage(message) {
 
   if (id && (message.wsSend || message.wsClose)) return;
 
+  if (id && message.flow) {
+    handleFlowControl(id, message.flow);
+    return;
+  }
+
   if (!url) {
     sendToNative({ id, error: "Missing 'url' in request message." });
     return;
@@ -583,6 +594,8 @@ async function handleNativeMessage(message) {
     let policy = REQUEST_TIMEOUTS[requestType];
     let headersMs = null;
     const controller = new AbortController();
+    const flow = { paused: false, cancelled: false, wake: null, controller };
+    activeResponses.set(id, flow);
     let timeoutHandle = null;
     let timeoutMs = policy.headersMs;
     let timeoutPhase = "waiting for response headers";
@@ -601,6 +614,7 @@ async function handleNativeMessage(message) {
     });
 
     try {
+      // Redirects stay on "follow": redirect "manual" returns an opaqueredirect that hides Location.
       const fetchOptions = {
         method: method || "GET",
         headers: withoutHeader(headers, "cookie"),
@@ -659,8 +673,16 @@ async function handleNativeMessage(message) {
       const reader = response.body.getReader();
 
       while (true) {
+        if (flow.paused) {
+          // Client backpressure is not server silence, so the body deadline is suspended.
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+          while (flow.paused && !flow.cancelled) await waitForFlowChange(flow);
+          if (flow.cancelled) return;
+          armTimeout(policy.idleMs, "waiting for next response chunk");
+        }
         const { done, value } = await reader.read();
         if (done) break;
+        if (flow.cancelled) return;
 
         if (value && value.byteLength > 0) {
           armTimeout(policy.idleMs, "waiting for next response chunk");
@@ -679,6 +701,7 @@ async function handleNativeMessage(message) {
       sendToNative({ id, stream: "end" });
     } catch (err) {
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (flow.cancelled) return;
 
       const aborted =
         controller.signal.aborted || (err && err.name === "AbortError");
@@ -698,6 +721,9 @@ async function handleNativeMessage(message) {
       } else {
         sendToNative({ id, error: errorMessage });
       }
+    } finally {
+      activeResponses.delete(id);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
     }
   }, () => {
     sendToNative({
@@ -708,15 +734,41 @@ async function handleNativeMessage(message) {
   });
 }
 
+function handleFlowControl(id, action) {
+  const flow = activeResponses.get(id);
+  if (!flow) return;
+  if (action === "pause") flow.paused = true;
+  else if (action === "resume") flow.paused = false;
+  else if (action === "cancel") {
+    flow.cancelled = true;
+    flow.paused = false;
+    flow.controller.abort();
+  } else return;
+  const wake = flow.wake;
+  flow.wake = null;
+  if (wake) wake();
+}
+
+function waitForFlowChange(flow) {
+  return new Promise((resolve) => { flow.wake = resolve; });
+}
+
 function bufferPendingMessage(message) {
+  if (pendingFailures.has(message.id)) return;
   pendingResponses.push(message);
-  if (pendingResponses.length > MAX_PENDING_RESPONSES) {
-    const dropped = pendingResponses.shift();
-    console.error(
-      "[chrometunnel] pending response buffer full, dropping oldest:",
-      dropped && dropped.id
-    );
+  while (pendingResponses.length > MAX_PENDING_RESPONSES) {
+    failOfflineResponse(pendingResponses[0].id);
   }
+}
+
+// Dropping one message would hand the client a silently incomplete body, so the whole response fails.
+function failOfflineResponse(id) {
+  for (let i = pendingResponses.length - 1; i >= 0; i--) {
+    if (pendingResponses[i].id === id) pendingResponses.splice(i, 1);
+  }
+  pendingFailures.set(id, "Response failed: native port was disconnected and the extension buffer was full.");
+  console.error("[chrometunnel] pending response buffer full, failing request:", id);
+  handleFlowControl(id, "cancel");
 }
 
 function sendToNative(message) {

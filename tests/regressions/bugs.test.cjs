@@ -88,7 +88,7 @@ test('BUG-10 stale session connected flag must not permanently suppress reconnec
 });
 test('BUG-11 HTTPS CONNECT must preserve the target nondefault port', async t => {
   const p = await proxy(t);
-  await tlsRequest(t, p, 'GET /api HTTP/1.1\r\nHost: example.test:8443\r\n\r\n', 'example.test:8443');
+  await tlsRequest(t, p, 'GET /api HTTP/1.1\r\nHost: example.test:8443\r\nConnection: close\r\n\r\n', 'example.test:8443');
   assert.equal(p.jobs[0].url, 'https://example.test:8443/api');
 });
 test('BUG-12 HTTPS chunked POST must parse body without throwing or silently truncating', async () => {

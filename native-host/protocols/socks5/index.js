@@ -4,6 +4,7 @@ const tls = require("tls");
 const parser = require("./parser");
 const { logFailedRequest } = require("../../failure-logger");
 const { isCorsPreflight, buildCorsPreflightHeaders } = require("../../core/cors");
+const { applyBackpressure } = require("../../core/backpressure");
 
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -345,13 +346,14 @@ function handlePlainStream(socket, initialChunk, target, options) {
           method,
           headers,
           bodyBuffer,
-          onResponseStart(start) {
+          onResponseStart(start, flow) {
             started = true;
+            socket.once("close", () => flow.cancel());
             writePlainStreamStart(socket, start, context);
           },
-          onResponseChunk(chunk) {
+          onResponseChunk(chunk, flow) {
             if (!socket.destroyed && chunk.length > 0) {
-              socket.write(chunk);
+              applyBackpressure(socket, flow, socket.write(chunk));
             }
           },
           onResponseEnd() {
