@@ -13,10 +13,13 @@
 const NATIVE_HOST_NAME = "local.chrometunnel.host";
 const SESSION_KEY_CONNECTED = "chrometunnel_connected";
 const SETTINGS_KEY = "chrometunnel_settings";
-const DEFAULT_SETTINGS = Object.freeze({ listening: true, route: "chrome" });
+const DEFAULT_SETTINGS = Object.freeze({ listening: true, route: "chrome", port: 8765 });
 const ROUTES = new Set(["chrome", "direct"]);
 const LOG_NAMES = new Set(["requests", "host", "folder"]);
 let hostState = null;
+let hostError = null;
+const pendingRequests = new Map();
+let nextRequestId = 1;
 
 // Wire helpers mirror native-host/chunking.js.
 const CHUNK_THRESHOLD_BYTES = 800 * 1024;
@@ -551,11 +554,16 @@ chrome.runtime.onStartup.addListener(ensureConnected);
 chrome.runtime.onInstalled.addListener(ensureConnected);
 
 // ---- Settings and popup ---------------------------------------------------
+function isValidPort(value) {
+  return Number.isInteger(value) && value >= 1024 && value <= 65535;
+}
+
 async function loadSettings() {
   const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] || {};
   return {
     listening: typeof stored.listening === "boolean" ? stored.listening : DEFAULT_SETTINGS.listening,
     route: ROUTES.has(stored.route) ? stored.route : DEFAULT_SETTINGS.route,
+    port: isValidPort(stored.port) ? stored.port : DEFAULT_SETTINGS.port,
   };
 }
 
@@ -570,8 +578,42 @@ function sendControl(message) {
   }
 }
 
+// Resolves with the host reply that carries the same id; times out so the popup never hangs.
+function askHost(control, fields = {}, timeoutMs = 5000) {
+  if (!port) return Promise.resolve({ ok: false, error: "Chrome native host is not connected." });
+  const id = `ctl-${nextRequestId++}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingRequests.delete(id);
+      resolve({ ok: false, error: "The native host did not reply." });
+    }, timeoutMs);
+    pendingRequests.set(id, { resolve, timer });
+    if (!sendControl({ id, control, ...fields })) {
+      clearTimeout(timer);
+      pendingRequests.delete(id);
+      resolve({ ok: false, error: "Could not send the request to the native host." });
+    }
+  });
+}
+
+function handleControlReply(message) {
+  const entry = pendingRequests.get(message.id);
+  if (entry) {
+    clearTimeout(entry.timer);
+    pendingRequests.delete(message.id);
+    entry.resolve(message);
+  } else if (message.ok === false) {
+    hostError = message.error;
+  }
+  if (message.ok === true) hostError = null;
+}
+
 async function sendSettingsToHost() {
   sendControl({ control: "setSettings", ...(await loadSettings()) });
+}
+
+async function currentState() {
+  return { settings: await loadSettings(), host: hostState, error: hostError, connected: port !== null };
 }
 
 async function handlePopupMessage(message) {
@@ -579,14 +621,30 @@ async function handlePopupMessage(message) {
     const next = await loadSettings();
     if (typeof message.listening === "boolean") next.listening = message.listening;
     if (ROUTES.has(message.route)) next.route = message.route;
+    if (message.port !== undefined) {
+      if (!isValidPort(message.port)) return { ...(await currentState()), error: "Port must be between 1024 and 65535." };
+      next.port = message.port;
+    }
+    const reply = await askHost("setSettings", next);
+    if (!reply.ok) return { ...(await currentState()), error: reply.error };
     await chrome.storage.local.set({ [SETTINGS_KEY]: next });
-    sendControl({ control: "setSettings", ...next });
+    hostState = reply.state || hostState;
+    hostError = null;
+  } else if (message.type === "listPorts") {
+    const reply = await askHost("listPorts");
+    return reply.ok ? { busy: reply.busy, current: reply.current } : { error: reply.error };
+  } else if (message.type === "checkPort") {
+    if (!isValidPort(message.port)) return { error: "Port must be between 1024 and 65535." };
+    const reply = await askHost("checkPort", { port: message.port });
+    return reply.ok ? { port: reply.port, free: reply.free, ours: reply.ours } : { error: reply.error };
   } else if (message.type === "openLog") {
-    if (LOG_NAMES.has(message.name)) sendControl({ control: "openLog", name: message.name });
+    if (!LOG_NAMES.has(message.name)) return { error: "Unknown log." };
+    const reply = await askHost("openLog", { name: message.name });
+    if (!reply.ok) return { ...(await currentState()), error: reply.error };
   } else if (message.type !== "getState") {
     return { error: "Unknown message." };
   }
-  return { settings: await loadSettings(), host: hostState, connected: port !== null };
+  return currentState();
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -658,8 +716,8 @@ async function handleNativeMessage(message) {
     hostState = message.state;
     return;
   }
-  if (message.control === "error") {
-    hostState = { ...hostState, lastError: message.error };
+  if (message.control === "reply") {
+    handleControlReply(message);
     return;
   }
 

@@ -42,36 +42,43 @@ test('failure log entries go to the requests log file in the log folder', () => 
   assert.match(writes[0].text, /source=proxy-server/);
 });
 
-test('control messages change listener and route and open only known logs', t => {
+test('control messages change listener and route and open only known logs', async t => {
   const logDir = tempDir(t);
   const opened = [], sent = [];
   const dispatcher = {
-    state: { listening: true, route: 'chrome', listenError: null },
+    state: { listening: true, route: 'chrome', listenError: null, port: 8765 },
     getState() { return { ...this.state }; },
     setRoute(mode) { this.state.route = mode; },
+    setPort(port) { this.state.port = port; },
     listen() { this.state.listening = true; },
     close() { this.state.listening = false; },
   };
   const options = {
-    dispatcher, send: message => sent.push(message), openPath: target => opened.push(target), port: 8765, logDir,
+    dispatcher, send: message => sent.push(message), openPath: target => opened.push(target), logDir,
     logFiles: { requests: path.join(logDir, 'requests-failed.log'), host: path.join(logDir, 'host-error.log') },
+    checkFree: async () => true,
   };
-  handleControlMessage({ control: 'setSettings', route: 'direct', listening: false }, options);
+  await handleControlMessage({ id: 'a', control: 'setSettings', route: 'direct', listening: false }, options);
   assert.equal(dispatcher.state.route, 'direct');
   assert.equal(dispatcher.state.listening, false);
+  assert.equal(sent.at(-1).control, 'reply');
+  assert.equal(sent.at(-1).id, 'a');
+  assert.equal(sent.at(-1).ok, true);
   assert.equal(sent.at(-1).state.route, 'direct');
 
-  handleControlMessage({ control: 'setSettings', route: 'bogus' }, options);
+  await handleControlMessage({ id: 'b', control: 'setSettings', route: 'bogus' }, options);
+  assert.equal(sent.at(-1).ok, false);
   assert.match(sent.at(-1).error, /Unknown route/);
 
-  handleControlMessage({ control: 'openLog', name: 'requests' }, options);
+  await handleControlMessage({ id: 'c', control: 'openLog', name: 'requests' }, options);
   assert.equal(opened[0], path.join(logDir, 'requests-failed.log'));
   assert.equal(fs.existsSync(opened[0]), true);
 
-  handleControlMessage({ control: 'openLog', name: 'folder' }, options);
+  await handleControlMessage({ id: 'd', control: 'openLog', name: 'folder' }, options);
   assert.equal(opened[1], logDir);
 
-  handleControlMessage({ control: 'openLog', name: '__proto__' }, options);
+  await handleControlMessage({ id: 'e', control: 'openLog', name: '__proto__' }, options);
+  assert.equal(sent.at(-1).ok, false);
   assert.match(sent.at(-1).error, /Unknown log/);
   assert.equal(opened.length, 2);
 });
@@ -142,22 +149,28 @@ test('direct route relays WebSocket frames straight to the upstream server', asy
   assert.equal(p.jobs.length, 0);
 });
 
-test('popup settings are stored, forwarded to the host, and host state is returned', async () => {
+test('popup settings are stored after the host accepts them and host state is returned', async () => {
   const e = await extension();
   await flush();
   assert.deepEqual(e.sent.find(message => message.control === 'setSettings'),
-    { control: 'setSettings', listening: true, route: 'chrome' });
+    { control: 'setSettings', listening: true, route: 'chrome', port: 8765 });
+  const ask = message => new Promise(resolve => e.chrome.runtime.onMessage.emit(message, {}, resolve));
 
-  const reply = await new Promise(resolve => e.chrome.runtime.onMessage.emit({ type: 'setSettings', route: 'direct' }, {}, resolve));
+  const saving = ask({ type: 'setSettings', route: 'direct' });
+  await flush();
+  await e.port.onMessage.emit({ control: 'reply', id: e.sent.at(-1).id, ok: true, state: { listening: true, route: 'direct', port: 8765, listenError: null } });
+  const reply = await saving;
   assert.equal(reply.settings.route, 'direct');
   assert.equal(e.local.chrometunnel_settings.route, 'direct');
-  assert.deepEqual(e.sent.at(-1), { control: 'setSettings', listening: true, route: 'direct' });
 
-  await new Promise(resolve => e.chrome.runtime.onMessage.emit({ type: 'openLog', name: 'requests' }, {}, resolve));
-  assert.deepEqual(e.sent.at(-1), { control: 'openLog', name: 'requests' });
+  const opening = ask({ type: 'openLog', name: 'requests' });
+  await flush();
+  assert.deepEqual(e.sent.at(-1), { id: e.sent.at(-1).id, control: 'openLog', name: 'requests' });
+  await e.port.onMessage.emit({ control: 'reply', id: e.sent.at(-1).id, ok: true });
+  await opening;
 
   await e.port.onMessage.emit({ control: 'state', state: { listening: false, route: 'direct', listenError: 'EADDRINUSE', port: 8765, logDir: '/logs' } });
-  const state = await new Promise(resolve => e.chrome.runtime.onMessage.emit({ type: 'getState' }, {}, resolve));
+  const state = await ask({ type: 'getState' });
   assert.equal(state.host.listenError, 'EADDRINUSE');
   assert.equal(state.connected, true);
 });

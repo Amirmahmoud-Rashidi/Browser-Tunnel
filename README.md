@@ -191,8 +191,11 @@ information before sharing logs.
 
 ## Popup settings
 
-- **Listen on 127.0.0.1:8765:** turn off to stop the local proxy port. Clients
-  cannot connect while it is off.
+- **Listen on 127.0.0.1 (proxy switch):** turn off to stop the local proxy port.
+  Clients cannot connect while it is off.
+- **Port:** choose a port from 1024 to 65535. The popup lists ports already in
+  use and checks the port before saving; a busy port is refused. After changing
+  the port, update the proxy address in browsers and in npm, git, and pip.
 - **Route through Chrome:** requests use the extension and Chrome's network
   stack, including Chrome proxy or VPN extensions.
 - **Direct from Windows:** the native host connects to the target itself. Chrome

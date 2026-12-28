@@ -133,7 +133,7 @@ let dispatcherHandle;
 try {
   dispatcherHandle = createDispatcher({
     port: PORT,
-    onStateChange: (state) => host.send({ control: "state", state: { ...state, port: PORT, logDir: LOG_DIR } }),
+    onStateChange: (state) => host.send({ control: "state", state: { ...state, logDir: LOG_DIR } }),
     sendToExtension: (job) => {
       console.error("[host.js] forwarding job to extension:", job.id, job.method, job.url);
       sendChunked(host.send, job, "host");
@@ -155,12 +155,8 @@ host.onMessage((rawMessage) => {
   }
 
   if (message && message.control) {
-    handleControlMessage(message, {
-      dispatcher: dispatcherHandle,
-      send: host.send,
-      openPath: openInExplorer,
-      port: PORT,
-    });
+    handleControlMessage(message, { dispatcher: dispatcherHandle, send: host.send, openPath: openInExplorer })
+      .catch((err) => logToFile("handleControlMessage", err));
     return;
   }
 

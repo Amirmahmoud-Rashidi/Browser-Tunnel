@@ -30,7 +30,7 @@ const { relayDirect } = require("./direct-relay");
  *        {id, url, method, headers, body} to forward to the extension.
  * @param {"chrome"|"direct"} [opts.route] - "direct" connects from the host instead of Chrome.
  * @param {(state: object) => void} [opts.onStateChange]
- * @returns {{ server: net.Server, handleExtensionResponse: (msg: object) => void, listen: () => void, close: () => void, setRoute: (mode: string) => void, getState: () => object }}
+ * @returns {{ server: net.Server, handleExtensionResponse: (msg: object) => void, listen: () => void, close: () => void, setRoute: (mode: string) => void, setPort: (port: number) => void, getState: () => object }}
  */
 function createDispatcher({ port, sendToExtension, route = "chrome", onStateChange = () => {} }) {
   const {
@@ -42,6 +42,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     handleExtensionResponse,
   } = createRelay({ sendToExtension });
   let routeMode = route;
+  let currentPort = port;
   const relayToExtension = (options) => (routeMode === "direct" ? relayDirect(options) : relayViaChrome(options));
   const isDirect = () => routeMode === "direct";
 
@@ -130,7 +131,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
   let listenError = null;
 
   function getState() {
-    return { listening: server.listening, route: routeMode, listenError };
+    return { listening: server.listening, route: routeMode, listenError, port: currentPort };
   }
 
   function emitState() {
@@ -141,7 +142,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     retryTimer = null;
     listenAttempts++;
     listenPending = true;
-    server.listen(port, "127.0.0.1");
+    server.listen(currentPort, "127.0.0.1");
   }
 
   server.on("listening", () => {
@@ -152,7 +153,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     }
     listenAttempts = 0;
     listenError = null;
-    console.error(`[dispatcher] listening on http://127.0.0.1:${port}`);
+    console.error(`[dispatcher] listening on http://127.0.0.1:${currentPort}`);
     emitState();
   });
 
@@ -161,7 +162,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     if (err.code === "EADDRINUSE" && wantListening && listenAttempts < MAX_LISTEN_ATTEMPTS) {
       const delayMs = 500 * listenAttempts;
       console.error(
-        `[dispatcher] port ${port} still in use (attempt ${listenAttempts}/${MAX_LISTEN_ATTEMPTS}), ` +
+        `[dispatcher] port ${currentPort} still in use (attempt ${listenAttempts}/${MAX_LISTEN_ATTEMPTS}), ` +
           `retrying in ${delayMs}ms...`
       );
       retryTimer = setTimeout(tryListen, delayMs);
@@ -201,9 +202,17 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     emitState();
   }
 
+  function setPort(next) {
+    if (next === currentPort) return;
+    const wasWanted = wantListening;
+    close();
+    currentPort = next;
+    if (wasWanted) listen();
+  }
+
   listen();
 
-  return { server, handleExtensionResponse, listen, close, setRoute, getState };
+  return { server, handleExtensionResponse, listen, close, setRoute, setPort, getState };
 }
 
 module.exports = { createDispatcher };
