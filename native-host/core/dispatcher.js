@@ -57,13 +57,12 @@ function createDispatcher({ port, sendToExtension }) {
     relayWsMessage,
     relayWsControl,
     wsTargets: wsClientTargets,
+    upgrades,
   });
-  wsProtocol.attach(httpServer, {
-    relayWsOpen,
-    relayWsMessage,
-    relayWsControl,
-    wsTargets: wsClientTargets,
-  });
+  const wsOptions = { relayWsOpen, relayWsMessage, relayWsControl, wsTargets: wsClientTargets };
+  wsProtocol.attach(httpServer, wsOptions);
+  // One upgrade emitter serves both CONNECT (TLS) and SOCKS5 tunnels.
+  wsProtocol.attach(upgrades, wsOptions);
 
   const getCertificateForHost =
     httpsProtocol.getCertificateForHost ||

@@ -19,8 +19,9 @@ function parseAuthority(value) {
 
 function attach(server, options) {
   const { relayToExtension } = options;
-  const upgrades = new EventEmitter();
-  if (options.relayWsOpen) wsProtocol.attach(upgrades, options);
+  // A caller that owns the upgrade emitter (dispatcher) attaches ws to it itself.
+  const upgrades = options.upgrades || new EventEmitter();
+  if (!options.upgrades && options.relayWsOpen) wsProtocol.attach(upgrades, options);
   server.on("connect", (req, clientSocket, head) => {
     let target, cert;
     try {

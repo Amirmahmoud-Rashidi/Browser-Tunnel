@@ -58,14 +58,22 @@ function event() {
   return { addListener(fn) { listeners.push(fn); },
     emit(...args) { return Promise.all(listeners.map(fn => fn(...args))); } };
 }
-async function extension({ fetch, WebSocket, storedConnected = false } = {}) {
+async function extension({ fetch, WebSocket, storedConnected = false, sessionRules = new Map() } = {}) {
   const time = clock(), sent = [], storage = { chrometunnel_connected: storedConnected };
   const port = { postMessage: msg => sent.push(plain(msg)), onMessage: event(), onDisconnect: event() };
   let connects = 0;
   const chrome = {
     alarms: { create() {}, onAlarm: event() },
-    runtime: { onStartup: event(), onInstalled: event(),
+    runtime: { id: 'chrometunnel-test', onStartup: event(), onInstalled: event(),
       connectNative() { connects++; return port; } },
+    declarativeNetRequest: {
+      sessionRules,
+      async getSessionRules() { return [...sessionRules.values()]; },
+      async updateSessionRules({ removeRuleIds = [], addRules = [] }) {
+        for (const id of removeRuleIds) sessionRules.delete(id);
+        for (const rule of addRules) sessionRules.set(rule.id, rule);
+      },
+    },
     storage: { session: {
       async get() { return { ...storage }; },
       async set(value) { Object.assign(storage, value); },

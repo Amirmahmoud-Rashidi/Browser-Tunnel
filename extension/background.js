@@ -102,6 +102,88 @@ function isStreamingContentType(value) {
   return ["text/event-stream", "application/x-ndjson", "application/json-seq"].includes(type);
 }
 
+function withoutHeader(headers, name) {
+  return Object.fromEntries(
+    Object.entries(headers || {}).filter(([key]) => key.toLowerCase() !== name)
+  );
+}
+
+// fetch() silently drops the forbidden `cookie` request header, so the client's
+// Cookie is set by a session DNR rule. The rule covers only this extension's
+// requests to one host and is removed once fetch() resolves, because the
+// request has left the browser by then. Requests with the same cookie share it.
+const cookieRules = new Map(); // host -> rule
+let nextCookieRuleId = 1;
+
+// Rules left by a previous service worker must not keep injecting cookies.
+const sessionRulesReset = chrome.declarativeNetRequest.getSessionRules()
+  .then((rules) => chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: rules.map((rule) => rule.id),
+  }))
+  .catch((err) => console.warn("Could not clear stale cookie rules:", err));
+
+async function acquireCookieRule(url, cookie) {
+  const host = new URL(url).hostname;
+  let rule = cookieRules.get(host);
+  while (rule && rule.cookie !== cookie) {
+    await rule.released;
+    rule = cookieRules.get(host);
+  }
+  if (rule) {
+    rule.count += 1;
+    try {
+      await rule.ready;
+    } catch (err) {
+      await releaseCookieRule(rule);
+      throw err;
+    }
+    return rule;
+  }
+
+  let done;
+  const released = new Promise((resolve) => { done = resolve; });
+  const id = nextCookieRuleId++;
+  rule = { host, cookie, id, count: 1, released, done, ready: null };
+  cookieRules.set(host, rule);
+  rule.ready = (async () => {
+    await sessionRulesReset;
+    await chrome.declarativeNetRequest.updateSessionRules({
+      addRules: [{
+        id,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [{ header: "cookie", operation: "set", value: cookie }],
+        },
+        condition: {
+          requestDomains: [host],
+          initiatorDomains: [chrome.runtime.id],
+          resourceTypes: ["xmlhttprequest"],
+        },
+      }],
+    });
+  })();
+  try {
+    await rule.ready;
+  } catch (err) {
+    if (cookieRules.get(host) === rule) cookieRules.delete(host);
+    await releaseCookieRule(rule).catch(() => {});
+    throw err;
+  }
+  return rule;
+}
+
+async function releaseCookieRule(rule) {
+  rule.count -= 1;
+  if (rule.count > 0) return;
+  if (cookieRules.get(rule.host) === rule) cookieRules.delete(rule.host);
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [rule.id] });
+  } finally {
+    rule.done();
+  }
+}
+
 // Detect intent BEFORE fetch(), because response Content-Type arrives too late
 // to choose the response-header deadline. Do not classify every chunked HTTP
 // transfer (downloads, JSON, etc.) as an application stream.
@@ -521,7 +603,7 @@ async function handleNativeMessage(message) {
     try {
       const fetchOptions = {
         method: method || "GET",
-        headers: headers || {},
+        headers: withoutHeader(headers, "cookie"),
         signal: controller.signal,
       };
 
@@ -529,7 +611,14 @@ async function handleNativeMessage(message) {
 
       // The response-header budget starts when this fetch starts, so time in
       // the queue cannot consume the stream's larger startup allowance.
-      const response = await fetch(url, fetchOptions);
+      const cookie = getHeader(headers, "cookie");
+      const cookieRule = cookie ? await acquireCookieRule(url, cookie) : null;
+      let response;
+      try {
+        response = await fetch(url, fetchOptions);
+      } finally {
+        if (cookieRule) await releaseCookieRule(cookieRule);
+      }
       headersMs = Date.now() - fetchStartedAt;
 
       const responseHeaders = {};
