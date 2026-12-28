@@ -108,11 +108,11 @@ function withoutHeader(headers, name) {
   );
 }
 
-// fetch() silently drops the forbidden `cookie` request header, so the client's
-// Cookie is set by a session DNR rule. The rule covers only this extension's
-// requests to one host and is removed once fetch() resolves, because the
-// request has left the browser by then. Requests with the same cookie share it.
-const cookieRules = new Map(); // host -> rule
+// fetch() drops the forbidden `cookie` request header and WebSocket has no header API,
+// so the client's Cookie is set by a session DNR rule. The rule covers only this
+// extension's requests to one host and type, and is removed once the request has left
+// the browser. Requests with the same cookie share it.
+const cookieRules = new Map(); // "type host" -> rule
 let nextCookieRuleId = 1;
 
 // Rules left by a previous service worker must not keep injecting cookies.
@@ -122,12 +122,13 @@ const sessionRulesReset = chrome.declarativeNetRequest.getSessionRules()
   }))
   .catch((err) => console.warn("Could not clear stale cookie rules:", err));
 
-async function acquireCookieRule(url, cookie) {
+async function acquireCookieRule(url, cookie, resourceType) {
   const host = new URL(url).hostname;
-  let rule = cookieRules.get(host);
+  const key = `${resourceType} ${host}`;
+  let rule = cookieRules.get(key);
   while (rule && rule.cookie !== cookie) {
     await rule.released;
-    rule = cookieRules.get(host);
+    rule = cookieRules.get(key);
   }
   if (rule) {
     rule.count += 1;
@@ -143,8 +144,8 @@ async function acquireCookieRule(url, cookie) {
   let done;
   const released = new Promise((resolve) => { done = resolve; });
   const id = nextCookieRuleId++;
-  rule = { host, cookie, id, count: 1, released, done, ready: null };
-  cookieRules.set(host, rule);
+  rule = { key, host, cookie, id, count: 1, released, done, ready: null };
+  cookieRules.set(key, rule);
   rule.ready = (async () => {
     await sessionRulesReset;
     await chrome.declarativeNetRequest.updateSessionRules({
@@ -158,7 +159,7 @@ async function acquireCookieRule(url, cookie) {
         condition: {
           requestDomains: [host],
           initiatorDomains: [chrome.runtime.id],
-          resourceTypes: ["xmlhttprequest"],
+          resourceTypes: [resourceType],
         },
       }],
     });
@@ -166,7 +167,7 @@ async function acquireCookieRule(url, cookie) {
   try {
     await rule.ready;
   } catch (err) {
-    if (cookieRules.get(host) === rule) cookieRules.delete(host);
+    if (cookieRules.get(key) === rule) cookieRules.delete(key);
     await releaseCookieRule(rule).catch(() => {});
     throw err;
   }
@@ -176,13 +177,75 @@ async function acquireCookieRule(url, cookie) {
 async function releaseCookieRule(rule) {
   rule.count -= 1;
   if (rule.count > 0) return;
-  if (cookieRules.get(rule.host) === rule) cookieRules.delete(rule.host);
+  if (cookieRules.get(rule.key) === rule) cookieRules.delete(rule.key);
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [rule.id] });
   } finally {
     rule.done();
   }
 }
+
+// Set-Cookie is hidden from fetch() and WebSocket, so webRequest reads it for this
+// extension's requests. A call is matched to its request by method and URL the first
+// time webRequest reports it; two identical requests in flight could swap cookies.
+const EXTENSION_ORIGIN = `chrome-extension://${chrome.runtime.id}`;
+const COOKIE_CAPTURE_WAIT_MS = 500;
+const EXTENSION_REQUEST_FILTER = { urls: ["<all_urls>"], types: ["xmlhttprequest", "websocket", "other"] };
+const pendingCaptures = [];
+const capturesByRequest = new Map(); // webRequest requestId -> capture
+
+function beginCapture(method, href) {
+  let notify;
+  const seen = new Promise((resolve) => { notify = resolve; });
+  const capture = {
+    key: `${String(method).toUpperCase()} ${href}`,
+    requestId: null,
+    headersSeen: false,
+    cookies: [],
+    seen,
+    notify,
+  };
+  pendingCaptures.push(capture);
+  return capture;
+}
+
+function endCapture(capture) {
+  const index = pendingCaptures.indexOf(capture);
+  if (index !== -1) pendingCaptures.splice(index, 1);
+  if (capture.requestId !== null) capturesByRequest.delete(capture.requestId);
+}
+
+// webRequest can report the response after fetch() resolves, so wait briefly for it.
+async function collectSetCookies(capture) {
+  if (capture.requestId !== null && !capture.headersSeen) {
+    let timer;
+    const grace = new Promise((resolve) => { timer = setTimeout(resolve, COOKIE_CAPTURE_WAIT_MS); });
+    await Promise.race([capture.seen, grace]);
+    clearTimeout(timer);
+  }
+  endCapture(capture);
+  return [...capture.cookies];
+}
+
+chrome.webRequest.onBeforeRequest.addListener((details) => {
+  if (details.initiator !== EXTENSION_ORIGIN) return;
+  const key = `${details.method} ${details.url}`;
+  const capture = pendingCaptures.find((c) => c.requestId === null && c.key === key);
+  if (!capture) return;
+  capture.requestId = details.requestId;
+  capturesByRequest.set(details.requestId, capture);
+}, EXTENSION_REQUEST_FILTER);
+
+// Redirect hops share one requestId, so the Set-Cookie of every hop is kept.
+chrome.webRequest.onHeadersReceived.addListener((details) => {
+  const capture = capturesByRequest.get(details.requestId);
+  if (!capture) return;
+  for (const { name, value } of details.responseHeaders || []) {
+    if (name.toLowerCase() === "set-cookie") capture.cookies.push(value);
+  }
+  capture.headersSeen = true;
+  capture.notify();
+}, EXTENSION_REQUEST_FILTER, ["responseHeaders", "extraHeaders"]);
 
 // Detect intent BEFORE fetch(), because response Content-Type arrives too late
 // to choose the response-header deadline. Do not classify every chunked HTTP
@@ -291,7 +354,7 @@ function closeBrowserSocket(ws, { code, reason } = {}) {
   }
 }
 
-function handleWebSocketOpen(message) {
+async function handleWebSocketOpen(message) {
   const { id, url, headers = {} } = message;
 
   if (typeof WebSocket === "undefined") {
@@ -322,6 +385,33 @@ function handleWebSocketOpen(message) {
     return;
   }
 
+  // Registered before any await, so a client close during Cookie setup still reaches the socket.
+  const session = { ws: null, closeOnOpen: null, releaseCookie: null };
+  wsSessions.set(id, session);
+  const capture = beginCapture("GET", parsed.href);
+  const endHandshake = () => {
+    const release = session.releaseCookie;
+    session.releaseCookie = null;
+    if (release) release();
+    endCapture(capture);
+  };
+
+  const cookie = getHeader(headers, "cookie");
+  if (cookie) {
+    try {
+      const rule = await acquireCookieRule(url, cookie, "websocket");
+      session.releaseCookie = () => releaseCookieRule(rule).catch(() => {});
+    } catch (err) {
+      endHandshake();
+      wsSessions.delete(id);
+      sendToNative({
+        id,
+        wsError: `Failed to set WebSocket cookie: ${err && err.message ? err.message : err}`,
+      });
+      return;
+    }
+  }
+
   // Pass through subprotocols if the client sent one.
   const subprotocols = headers["sec-websocket-protocol"];
   let ws;
@@ -338,21 +428,21 @@ function handleWebSocketOpen(message) {
       ws = new WebSocket(url);
     }
   } catch (err) {
+    endHandshake();
+    wsSessions.delete(id);
     sendToNative({
       id,
       wsError: `Failed to construct WebSocket: ${err && err.message ? err.message : err}`,
     });
     return;
   }
-
-  // Hold a reference so a CONNECTING WebSocket survives between turns
-  // and so we can call close() on it if the client closed first.
-  const session = { ws, closeOnOpen: null };
-  wsSessions.set(id, session);
+  session.ws = ws;
 
   ws.binaryType = "arraybuffer"; // Keep binary and text event delivery in order.
 
   ws.onopen = () => {
+    const setCookies = [...capture.cookies];
+    endHandshake();
     // Report accepted. The native host writes the 101 to the client and
     // starts relaying bytes in both directions.
     //
@@ -361,7 +451,9 @@ function handleWebSocketOpen(message) {
     // browser pipeline that fetch() also uses. The browser will reject
     // non-101 handshakes by firing onerror before onopen ever fires,
     // so the absence of an "error" means a successful 101.
-    sendToNative({ id, wsAccepted: true, headers: ws.protocol ? { "sec-websocket-protocol": ws.protocol } : {} });
+    const acceptedHeaders = ws.protocol ? { "sec-websocket-protocol": ws.protocol } : {};
+    if (setCookies.length > 0) acceptedHeaders["set-cookie"] = setCookies;
+    sendToNative({ id, wsAccepted: true, headers: acceptedHeaders });
     if (session.closeOnOpen) {
       try {
         closeBrowserSocket(ws, session.closeOnOpen);
@@ -409,6 +501,7 @@ function handleWebSocketOpen(message) {
   };
 
   ws.onerror = (event) => {
+    endHandshake();
     // We can't read the actual error reason from the service-worker
     // side — browsers intentionally hide that. Report a generic
     // message; details are only visible in the chrome://extensions
@@ -423,6 +516,7 @@ function handleWebSocketOpen(message) {
   };
 
   ws.onclose = (event) => {
+    endHandshake();
     if (wsSessions.has(id)) {
       const code = typeof event.code === "number" ? event.code : 1005;
       const reason = typeof event.reason === "string" ? event.reason : "";
@@ -524,7 +618,7 @@ async function handleNativeMessage(message) {
     const session = wsSessions.get(id);
     const { payload, isBinary, kind } = message.wsSend;
     const bytes = base64ToUint8Array(payload || "");
-    if (session.ws.readyState === WebSocket.OPEN) {
+    if (session.ws && session.ws.readyState === WebSocket.OPEN) {
       try {
         // The host answers control pings locally. Never turn them into data.
         if (kind !== "ping" && kind !== "pong") {
@@ -541,11 +635,10 @@ async function handleNativeMessage(message) {
     const session = wsSessions.get(id);
     const { code, reason } = message.wsClose || {};
     try {
-      if (session.ws.readyState === WebSocket.OPEN) {
+      if (session.ws && session.ws.readyState === WebSocket.OPEN) {
         closeBrowserSocket(session.ws, { code, reason });
-      } else if (session.ws.readyState === WebSocket.CONNECTING) {
-        // Will be closed by the ws.onopen / ws.onerror path. We can
-        // remember the intent and apply on open.
+      } else if (!session.ws || session.ws.readyState === WebSocket.CONNECTING) {
+        // Applied on open, or once the WebSocket is created after Cookie setup.
         session.closeOnOpen = {
           code: typeof code === "number" ? code : 1000,
           reason: typeof reason === "string" ? reason : "",
@@ -600,6 +693,7 @@ async function handleNativeMessage(message) {
     let timeoutMs = policy.headersMs;
     let timeoutPhase = "waiting for response headers";
     let streamStarted = false;
+    let capture = null;
 
     function armTimeout(ms, phase) {
       if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -626,7 +720,8 @@ async function handleNativeMessage(message) {
       // The response-header budget starts when this fetch starts, so time in
       // the queue cannot consume the stream's larger startup allowance.
       const cookie = getHeader(headers, "cookie");
-      const cookieRule = cookie ? await acquireCookieRule(url, cookie) : null;
+      const cookieRule = cookie ? await acquireCookieRule(url, cookie, "xmlhttprequest") : null;
+      capture = beginCapture(fetchOptions.method, new URL(url).href);
       let response;
       try {
         response = await fetch(url, fetchOptions);
@@ -634,11 +729,13 @@ async function handleNativeMessage(message) {
         if (cookieRule) await releaseCookieRule(cookieRule);
       }
       headersMs = Date.now() - fetchStartedAt;
+      const setCookies = await collectSetCookies(capture);
 
       const responseHeaders = {};
       for (const [key, value] of response.headers.entries()) {
         responseHeaders[key] = value;
       }
+      if (setCookies.length > 0) responseHeaders["set-cookie"] = setCookies;
 
       // Servers may reveal a stream only in their response. This upgrades body
       // timeouts; only request-side hints can extend the earlier header wait.
@@ -724,6 +821,7 @@ async function handleNativeMessage(message) {
     } finally {
       activeResponses.delete(id);
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (capture) endCapture(capture);
     }
   }, () => {
     sendToNative({

@@ -5,6 +5,7 @@ const parser = require("./parser");
 const { logFailedRequest } = require("../../failure-logger");
 const { isCorsPreflight, buildCorsPreflightHeaders } = require("../../core/cors");
 const { applyBackpressure } = require("../../core/backpressure");
+const { serializeHeaders } = require("../../core/headers");
 
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -413,9 +414,7 @@ function writePlainStreamStart(socket, start, context) {
   headers["connection"] = "close";
 
   const statusLine = `HTTP/1.1 ${status} ${statusText}`.trimEnd();
-  const headerLines = Object.entries(headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join("\r\n");
+  const headerLines = serializeHeaders(headers);
   socket.write(`${statusLine}\r\n${headerLines}\r\n\r\n`);
 }
 
@@ -443,9 +442,7 @@ function writePlainResult(socket, result, context) {
   const statusLine = `HTTP/1.1 ${result.status || 200} ${
     result.statusText || ""
   }`.trimEnd();
-  const headerLines = Object.entries(headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join("\r\n");
+  const headerLines = serializeHeaders(headers);
 
   socket.write(`${statusLine}\r\n${headerLines}\r\n\r\n`);
   socket.end(responseBody);

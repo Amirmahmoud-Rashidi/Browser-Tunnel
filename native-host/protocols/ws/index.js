@@ -32,7 +32,7 @@ const {
   OP_PING,
   OP_PONG,
 } = require("./ws-frames");
-const { stripHopByHop } = require("../../core/headers");
+const { stripHopByHop, serializeHeaders } = require("../../core/headers");
 const { logFailedRequest } = require("../../failure-logger");
 
 // Close code used when we synthesize a 502 (the proxy never saw a real
@@ -109,9 +109,7 @@ function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets
           "Sec-WebSocket-Accept": acceptKey,
           ...filterExtensionHeaders(result.headers || {}),
         };
-        const headerLines = Object.entries(responseHeaders)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join("\r\n");
+        const headerLines = serializeHeaders(responseHeaders);
         clientSocket.write(
           `HTTP/1.1 101 Switching Protocols\r\n${headerLines}\r\n\r\n`
         );

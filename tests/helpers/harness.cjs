@@ -64,6 +64,7 @@ async function extension({ fetch, WebSocket, storedConnected = false, sessionRul
   let connects = 0;
   const chrome = {
     alarms: { create() {}, onAlarm: event() },
+    webRequest: { onBeforeRequest: event(), onHeadersReceived: event() },
     runtime: { id: 'chrometunnel-test', onStartup: event(), onInstalled: event(),
       connectNative() {
         connects++;

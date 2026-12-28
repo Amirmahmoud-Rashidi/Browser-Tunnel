@@ -6,6 +6,7 @@ const wsProtocol = require("../ws");
 const { logFailedRequest } = require("../../failure-logger");
 const { isCorsPreflight, buildCorsPreflightHeaders, applyCorsResponseHeaders } = require("../../core/cors");
 const { applyBackpressure } = require("../../core/backpressure");
+const { serializeHeaders } = require("../../core/headers");
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const KEEP_ALIVE_IDLE_MS = 60_000;
@@ -269,9 +270,7 @@ function writeTlsStreamStart(tlsSocket, start, context, state) {
   headers["connection"] = state.keepAlive ? "keep-alive" : "close";
 
   const statusLine = `HTTP/1.1 ${status} ${start.statusText || ""}`.trimEnd();
-  const headerLines = Object.entries(headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join("\r\n");
+  const headerLines = serializeHeaders(headers);
 
   tlsSocket.write(`${statusLine}\r\n${headerLines}\r\n\r\n`);
 }
@@ -339,9 +338,7 @@ function writeTlsResult(tlsSocket, result, context, state) {
   const statusLine = `HTTP/1.1 ${status} ${
     result.statusText || ""
   }`.trimEnd();
-  const headerLines = Object.entries(headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join("\r\n");
+  const headerLines = serializeHeaders(headers);
 
   tlsSocket.write(`${statusLine}\r\n${headerLines}\r\n\r\n`);
   if (!noBody) tlsSocket.write(responseBody);
