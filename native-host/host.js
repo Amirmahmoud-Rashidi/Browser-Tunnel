@@ -27,18 +27,17 @@
 // So any crash here is otherwise silent — the extension just sees
 // "Native host has exited" with no explanation. To make debugging
 // possible, every startup error and uncaught exception is also written
-// to host-error.log next to this script.
+// to host-error.log in the log folder (core/log-paths.js).
 
 const fs = require("fs");
 const path = require("path");
-const { execSync } = require("child_process");
-
-const LOG_PATH = path.join(__dirname, "host-error.log");
+const { execSync, spawn } = require("child_process");
+const { appendLog, LOG_FILES } = require("./core/log-paths");
 
 function logToFile(label, err) {
   const line = `[${new Date().toISOString()}] ${label}: ${err && err.stack ? err.stack : err}\n`;
   try {
-    fs.appendFileSync(LOG_PATH, line);
+    appendLog(LOG_FILES.host, line);
   } catch (writeErr) {
     // Nothing more we can do if even the log file can't be written.
   }
@@ -117,9 +116,15 @@ function killStaleListenerOnPort(port) {
 
 killStaleListenerOnPort(PORT);
 
+function openInExplorer(target) {
+  spawn("explorer.exe", [target], { detached: true, stdio: "ignore" }).unref();
+}
+
 const { createNativeMessagingHost } = require("./native-messaging");
 const { createDispatcher } = require("./core/dispatcher");
 const { sendChunked, createChunkReassembler } = require("./chunking");
+const { handleControlMessage } = require("./core/control");
+const { LOG_DIR } = require("./core/log-paths");
 
 const host = createNativeMessagingHost();
 const reassembler = createChunkReassembler();
@@ -128,6 +133,7 @@ let dispatcherHandle;
 try {
   dispatcherHandle = createDispatcher({
     port: PORT,
+    onStateChange: (state) => host.send({ control: "state", state: { ...state, port: PORT, logDir: LOG_DIR } }),
     sendToExtension: (job) => {
       console.error("[host.js] forwarding job to extension:", job.id, job.method, job.url);
       sendChunked(host.send, job, "host");
@@ -138,36 +144,6 @@ try {
   throw err;
 }
 
-// createDispatcher's server.listen() can fail asynchronously (e.g. the
-// port is already in use by a leftover process that hasn't fully exited
-// yet). core/dispatcher.js retries a few times internally with backoff
-// for exactly this case. This handler logs every attempt's error and
-// only gives up (exits) once retries are exhausted — determined by
-// checking whether the server ever successfully starts listening.
-let hasStartedListening = false;
-dispatcherHandle.server.once("listening", () => {
-  hasStartedListening = true;
-});
-
-dispatcherHandle.server.on("error", (err) => {
-  logToFile(`dispatcher error (port ${PORT})`, err);
-  if (err.code === "EADDRINUSE") {
-    console.error(`[host.js] port ${PORT} in use, core/dispatcher.js will retry automatically.`);
-    // Give the dispatcher's internal retry loop a chance; only exit if,
-    // after a generous window, we still never reached "listening".
-    setTimeout(() => {
-      if (!hasStartedListening) {
-        logToFile(`dispatcher error (port ${PORT})`, new Error("Exhausted retries, giving up."));
-        console.error(`[host.js] giving up on port ${PORT} after retries exhausted.`);
-        process.exit(1);
-      }
-    }, 4000);
-    return;
-  }
-  // Any other error is not something we know how to recover from.
-  process.exit(1);
-});
-
 const { handleExtensionResponse } = dispatcherHandle;
 
 console.error("[host.js] native messaging host started, waiting for messages...");
@@ -176,6 +152,16 @@ host.onMessage((rawMessage) => {
   const message = reassembler.handle(rawMessage);
   if (message === null) {
     return; // still waiting for more chunks of this message
+  }
+
+  if (message && message.control) {
+    handleControlMessage(message, {
+      dispatcher: dispatcherHandle,
+      send: host.send,
+      openPath: openInExplorer,
+      port: PORT,
+    });
+    return;
   }
 
   if (message && message.ping) {

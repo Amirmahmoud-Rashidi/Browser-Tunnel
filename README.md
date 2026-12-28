@@ -181,12 +181,26 @@ should only be used if you understand that trade-off.
 
 ## Troubleshooting
 
-The native host writes failed requests to
-`native-host/requests-failed.log`. The log includes failed HTTP statuses as
-well as relay, TLS, and extension errors; successful requests are not logged.
-Startup and dispatcher errors are written to `native-host/host-error.log`.
+Open the extension popup and use the log buttons, or open the folder
+`%LOCALAPPDATA%\chrometunnel\logs` directly. The native host writes failed
+requests to `requests-failed.log` in that folder. The log includes failed HTTP
+statuses as well as relay, TLS, and extension errors; successful requests are
+not logged. Startup and dispatcher errors are written to `host-error.log`.
 Check these files if a request fails, and redact URLs or other sensitive
 information before sharing logs.
+
+## Popup settings
+
+- **Listen on 127.0.0.1:8765:** turn off to stop the local proxy port. Clients
+  cannot connect while it is off.
+- **Route through Chrome:** requests use the extension and Chrome's network
+  stack, including Chrome proxy or VPN extensions.
+- **Direct from Windows:** the native host connects to the target itself. Chrome
+  proxy extensions and Chrome's cookie jar are bypassed; the client's own Cookie
+  headers are passed through. Redirects are returned to the client unchanged.
+  Node.js uses its bundled CA list, so a CA installed only in the Windows store
+  (for example, a corporate CA) may not be trusted for HTTPS or WSS in this mode.
+
 
 ## Tests
 

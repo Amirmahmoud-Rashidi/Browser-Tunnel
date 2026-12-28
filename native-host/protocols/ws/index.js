@@ -34,13 +34,14 @@ const {
 } = require("./ws-frames");
 const { stripHopByHop, serializeHeaders } = require("../../core/headers");
 const { logFailedRequest } = require("../../failure-logger");
+const { relayDirectUpgrade } = require("../../core/direct-relay");
 
 // Close code used when we synthesize a 502 (the proxy never saw a real
 // WebSocket close, so there is no code from the server side).
 const LOCAL_CLOSE_CODE = 1011; // "server error"
 const LOCAL_CLOSE_REASON = "Proxy error";
 
-function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets }) {
+function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets, isDirect }) {
   const targets = wsTargets || new Map();
 
   server.on("upgrade", (req, clientSocket, head) => {
@@ -60,6 +61,15 @@ function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets
         url: "(unknown)",
         reason: "Missing Host header on WebSocket upgrade",
         phase: "handshake",
+      });
+      return;
+    }
+
+    if (isDirect && isDirect()) {
+      relayDirectUpgrade(targetUrl, req, clientSocket, head, {
+        onError: (err) => logFailedRequest({
+          source: "ws-direct", method: "GET", url: targetUrl, reason: err.message, phase: "handshake",
+        }),
       });
       return;
     }

@@ -21,23 +21,29 @@ const httpProtocol = require("../protocols/http");
 const httpsProtocol = require("../protocols/https");
 const wsProtocol = require("../protocols/ws");
 const socks5Protocol = require("../protocols/socks5");
+const { relayDirect } = require("./direct-relay");
 
 /**
  * @param {object} opts
  * @param {number} opts.port - local port to listen on
  * @param {(job: object) => void} opts.sendToExtension - called with
  *        {id, url, method, headers, body} to forward to the extension.
- * @returns {{ server: net.Server, handleExtensionResponse: (msg: object) => void }}
+ * @param {"chrome"|"direct"} [opts.route] - "direct" connects from the host instead of Chrome.
+ * @param {(state: object) => void} [opts.onStateChange]
+ * @returns {{ server: net.Server, handleExtensionResponse: (msg: object) => void, listen: () => void, close: () => void, setRoute: (mode: string) => void, getState: () => object }}
  */
-function createDispatcher({ port, sendToExtension }) {
+function createDispatcher({ port, sendToExtension, route = "chrome", onStateChange = () => {} }) {
   const {
-    relayToExtension,
+    relayToExtension: relayViaChrome,
     relayWsOpen,
     relayWsMessage,
     relayWsControl,
     onWsInbound,
     handleExtensionResponse,
   } = createRelay({ sendToExtension });
+  let routeMode = route;
+  const relayToExtension = (options) => (routeMode === "direct" ? relayDirect(options) : relayViaChrome(options));
+  const isDirect = () => routeMode === "direct";
 
   // WebSocket client sockets, keyed by the relay id. protocols/ws
   // registers itself in this map after a successful 101, so inbound
@@ -59,7 +65,7 @@ function createDispatcher({ port, sendToExtension }) {
     wsTargets: wsClientTargets,
     upgrades,
   });
-  const wsOptions = { relayWsOpen, relayWsMessage, relayWsControl, wsTargets: wsClientTargets };
+  const wsOptions = { relayWsOpen, relayWsMessage, relayWsControl, wsTargets: wsClientTargets, isDirect };
   wsProtocol.attach(httpServer, wsOptions);
   // One upgrade emitter serves both CONNECT (TLS) and SOCKS5 tunnels.
   wsProtocol.attach(upgrades, wsOptions);
@@ -87,6 +93,12 @@ function createDispatcher({ port, sendToExtension }) {
     });
   });
 
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+
   // Wire inbound (extension → client) WebSocket traffic to the protocol
   // module so the right client socket gets the bytes/close.
   onWsInbound((evt) => {
@@ -109,39 +121,89 @@ function createDispatcher({ port, sendToExtension }) {
     }
   });
 
-  // If a previous host.js instance just exited (e.g. after Chrome's
-  // service worker died and we detected the broken pipe), Windows/Node
-  // may take a brief moment to fully release the port. Retry a few times
-  // with backoff instead of giving up immediately on the first
-  // EADDRINUSE, which previously caused a hard crash-loop.
-  let listenAttempts = 0;
+  // A port still held by a host that just exited is retried with backoff.
   const MAX_LISTEN_ATTEMPTS = 5;
+  let wantListening = false;
+  let listenAttempts = 0;
+  let listenPending = false;
+  let retryTimer = null;
+  let listenError = null;
+
+  function getState() {
+    return { listening: server.listening, route: routeMode, listenError };
+  }
+
+  function emitState() {
+    onStateChange(getState());
+  }
 
   function tryListen() {
+    retryTimer = null;
     listenAttempts++;
+    listenPending = true;
     server.listen(port, "127.0.0.1");
   }
+
+  server.on("listening", () => {
+    listenPending = false;
+    if (!wantListening) {
+      server.close();
+      return;
+    }
+    listenAttempts = 0;
+    listenError = null;
+    console.error(`[dispatcher] listening on http://127.0.0.1:${port}`);
+    emitState();
+  });
+
   server.on("error", (err) => {
-    if (err.code === "EADDRINUSE" && listenAttempts < MAX_LISTEN_ATTEMPTS) {
+    listenPending = false;
+    if (err.code === "EADDRINUSE" && wantListening && listenAttempts < MAX_LISTEN_ATTEMPTS) {
       const delayMs = 500 * listenAttempts;
       console.error(
         `[dispatcher] port ${port} still in use (attempt ${listenAttempts}/${MAX_LISTEN_ATTEMPTS}), ` +
           `retrying in ${delayMs}ms...`
       );
-      setTimeout(tryListen, delayMs);
+      retryTimer = setTimeout(tryListen, delayMs);
+      return;
     }
-    // If retries are exhausted or it's some other error, let it propagate
-    // to whatever error listener the caller (host.js) attaches, which
-    // logs it and exits — that's still the right behavior for anything
-    // that isn't a transient post-exit port hold.
-  });
-  server.once("listening", () => {
-    console.error(`[dispatcher] listening on http://127.0.0.1:${port}`);
+    const wasWanted = wantListening;
+    wantListening = false;
+    listenAttempts = 0;
+    listenError = wasWanted ? err.message : null;
+    console.error(`[dispatcher] listen failed: ${err.message}`);
+    emitState();
   });
 
-  tryListen();
+  function listen() {
+    wantListening = true;
+    if (server.listening || listenPending || retryTimer) return;
+    listenAttempts = 0;
+    listenError = null;
+    tryListen();
+  }
 
-  return { server, handleExtensionResponse };
+  function close() {
+    wantListening = false;
+    listenAttempts = 0;
+    listenError = null;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+    if (server.listening) server.close();
+    emitState();
+  }
+
+  function setRoute(mode) {
+    if (mode !== "chrome" && mode !== "direct") throw new Error(`Unknown route: ${mode}`);
+    routeMode = mode;
+    emitState();
+  }
+
+  listen();
+
+  return { server, handleExtensionResponse, listen, close, setRoute, getState };
 }
 
 module.exports = { createDispatcher };

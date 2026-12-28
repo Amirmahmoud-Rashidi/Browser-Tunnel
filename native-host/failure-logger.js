@@ -1,6 +1,6 @@
 // failure-logger.js — Logs every FAILED request (never successful ones)
 // with full detail: where it came from, where it was going, what kind of
-// failure, and when. Written to requests-failed.log next to this file.
+// failure, and when. Written to requests-failed.log in the log folder (core/log-paths.js).
 //
 // "Failure" here means any of:
 //   - the local proxy couldn't relay the request at all (e.g. malformed
@@ -18,10 +18,9 @@
 // Successful requests (2xx/3xx) are never logged here — this file is
 // failure-only by design, to keep it small and relevant.
 
-const fs = require("fs");
-const path = require("path");
+const { appendLog, LOG_FILES } = require("./core/log-paths");
 
-const LOG_PATH = path.join(__dirname, "requests-failed.log");
+const LOG_PATH = LOG_FILES.requests;
 
 /**
  * @param {object} entry
@@ -56,7 +55,7 @@ function logFailedRequest(entry) {
   const line = parts.join(" ") + "\n";
 
   try {
-    fs.appendFileSync(LOG_PATH, line);
+    appendLog(LOG_PATH, line);
   } catch (err) {
     // If we can't even write the failure log, there's nothing further
     // to do — don't let logging itself crash the proxy.

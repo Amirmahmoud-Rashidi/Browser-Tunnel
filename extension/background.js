@@ -12,6 +12,11 @@
 
 const NATIVE_HOST_NAME = "local.chrometunnel.host";
 const SESSION_KEY_CONNECTED = "chrometunnel_connected";
+const SETTINGS_KEY = "chrometunnel_settings";
+const DEFAULT_SETTINGS = Object.freeze({ listening: true, route: "chrome" });
+const ROUTES = new Set(["chrome", "direct"]);
+const LOG_NAMES = new Set(["requests", "host", "folder"]);
+let hostState = null;
 
 // Wire helpers mirror native-host/chunking.js.
 const CHUNK_THRESHOLD_BYTES = 800 * 1024;
@@ -110,9 +115,9 @@ function withoutHeader(headers, name) {
 
 // fetch() drops the forbidden `cookie` request header and WebSocket has no header API,
 // so the client's Cookie is set by a session DNR rule. The rule covers only this
-// extension's requests to one host and type, and is removed once the request has left
-// the browser. Requests with the same cookie share it.
-const cookieRules = new Map(); // "type host" -> rule
+// extension's request to one URL and type, and is removed once the request has left
+// the browser. Requests with the same URL and cookie share it.
+const cookieRules = new Map(); // "type url" -> rule
 let nextCookieRuleId = 1;
 
 // Rules left by a previous service worker must not keep injecting cookies.
@@ -122,9 +127,14 @@ const sessionRulesReset = chrome.declarativeNetRequest.getSessionRules()
   }))
   .catch((err) => console.warn("Could not clear stale cookie rules:", err));
 
+// DNR rules match by pattern, so one rule per URL keeps differing cookies on one host independent.
+function exactUrlFilter(href) {
+  return `^${href.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
+}
+
 async function acquireCookieRule(url, cookie, resourceType) {
-  const host = new URL(url).hostname;
-  const key = `${resourceType} ${host}`;
+  const href = new URL(url).href;
+  const key = `${resourceType} ${href}`;
   let rule = cookieRules.get(key);
   while (rule && rule.cookie !== cookie) {
     await rule.released;
@@ -144,7 +154,7 @@ async function acquireCookieRule(url, cookie, resourceType) {
   let done;
   const released = new Promise((resolve) => { done = resolve; });
   const id = nextCookieRuleId++;
-  rule = { key, host, cookie, id, count: 1, released, done, ready: null };
+  rule = { key, cookie, id, count: 1, released, done, ready: null };
   cookieRules.set(key, rule);
   rule.ready = (async () => {
     await sessionRulesReset;
@@ -157,7 +167,7 @@ async function acquireCookieRule(url, cookie, resourceType) {
           requestHeaders: [{ header: "cookie", operation: "set", value: cookie }],
         },
         condition: {
-          requestDomains: [host],
+          regexFilter: exactUrlFilter(href),
           initiatorDomains: [chrome.runtime.id],
           resourceTypes: [resourceType],
         },
@@ -540,6 +550,50 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onStartup.addListener(ensureConnected);
 chrome.runtime.onInstalled.addListener(ensureConnected);
 
+// ---- Settings and popup ---------------------------------------------------
+async function loadSettings() {
+  const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] || {};
+  return {
+    listening: typeof stored.listening === "boolean" ? stored.listening : DEFAULT_SETTINGS.listening,
+    route: ROUTES.has(stored.route) ? stored.route : DEFAULT_SETTINGS.route,
+  };
+}
+
+function sendControl(message) {
+  if (!port) return false;
+  try {
+    port.postMessage(message);
+    return true;
+  } catch (err) {
+    console.error("[chrometunnel] control send failed:", err);
+    return false;
+  }
+}
+
+async function sendSettingsToHost() {
+  sendControl({ control: "setSettings", ...(await loadSettings()) });
+}
+
+async function handlePopupMessage(message) {
+  if (message.type === "setSettings") {
+    const next = await loadSettings();
+    if (typeof message.listening === "boolean") next.listening = message.listening;
+    if (ROUTES.has(message.route)) next.route = message.route;
+    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    sendControl({ control: "setSettings", ...next });
+  } else if (message.type === "openLog") {
+    if (LOG_NAMES.has(message.name)) sendControl({ control: "openLog", name: message.name });
+  } else if (message.type !== "getState") {
+    return { error: "Unknown message." };
+  }
+  return { settings: await loadSettings(), host: hostState, connected: port !== null };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  handlePopupMessage(message || {}).then(sendResponse, (err) => sendResponse({ error: String(err) }));
+  return true;
+});
+
 // ---- Native messaging connection ----------------------------------------
 async function ensureConnected() {
   if (port) return;
@@ -572,12 +626,14 @@ function connect() {
       err ? err.message : ""
     );
     port = null;
+    hostState = null;
     chrome.storage.session.set({ [SESSION_KEY_CONNECTED]: false });
     setTimeout(ensureConnected, 2000);
   });
 
   console.log("[chrometunnel] connected to native host:", NATIVE_HOST_NAME);
   flushPendingResponses();
+  sendSettingsToHost();
 }
 
 function flushPendingResponses() {
@@ -595,6 +651,15 @@ function flushPendingResponses() {
 async function handleNativeMessage(message) {
   if (!message || typeof message !== "object") {
     console.warn("[chrometunnel] ignoring malformed message:", message);
+    return;
+  }
+
+  if (message.control === "state") {
+    hostState = message.state;
+    return;
+  }
+  if (message.control === "error") {
+    hostState = { ...hostState, lastError: message.error };
     return;
   }
 
@@ -687,7 +752,7 @@ async function handleNativeMessage(message) {
   sendToNative({ id, progress: "queued", requestType, timeoutMs: QUEUE_TIMEOUT_MS });
 
   runWithConcurrencyLimit(async (releaseSlot) => {
-    const fetchStartedAt = Date.now();
+    let fetchStartedAt = Date.now();
     const queueMs = fetchStartedAt - receivedAt;
     let policy = REQUEST_TIMEOUTS[requestType];
     let headersMs = null;
@@ -699,6 +764,7 @@ async function handleNativeMessage(message) {
     let timeoutPhase = "waiting for response headers";
     let streamStarted = false;
     let capture = null;
+    let cookieRule = null;
 
     function armTimeout(ms, phase) {
       if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -706,11 +772,6 @@ async function handleNativeMessage(message) {
       timeoutPhase = phase;
       timeoutHandle = setTimeout(() => controller.abort(), ms);
     }
-
-    armTimeout(policy.headersMs, "waiting for response headers");
-    sendToNative({
-      id, progress: "fetching", requestType, timeoutMs: policy.headersMs, queueMs,
-    });
 
     try {
       // Redirects stay on "follow": redirect "manual" returns an opaqueredirect that hides Location.
@@ -722,10 +783,16 @@ async function handleNativeMessage(message) {
 
       if (body) fetchOptions.body = base64ToUint8Array(body);
 
+      // Waiting on another request's cookie rule is not response time, so the budget starts after it.
+      const cookie = getHeader(headers, "cookie");
+      if (cookie) cookieRule = await acquireCookieRule(url, cookie, "xmlhttprequest");
       // The response-header budget starts when this fetch starts, so time in
       // the queue cannot consume the stream's larger startup allowance.
-      const cookie = getHeader(headers, "cookie");
-      const cookieRule = cookie ? await acquireCookieRule(url, cookie, "xmlhttprequest") : null;
+      fetchStartedAt = Date.now();
+      armTimeout(policy.headersMs, "waiting for response headers");
+      sendToNative({
+        id, progress: "fetching", requestType, timeoutMs: policy.headersMs, queueMs,
+      });
       capture = beginCapture(fetchOptions.method, new URL(url).href);
       let response;
       try {

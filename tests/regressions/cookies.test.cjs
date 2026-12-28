@@ -82,7 +82,8 @@ test('COOKIE-5 Cookie from the client must be set on the WebSocket handshake and
   assert.ok(socket, 'WebSocket was not created');
   assert.equal(socket.rulesAtCreate.length, 1, 'cookie rule must exist when the WebSocket is constructed');
   assert.deepEqual(plain(socket.rulesAtCreate[0].condition.resourceTypes), ['websocket']);
-  assert.deepEqual(plain(socket.rulesAtCreate[0].condition.requestDomains), ['chat.test']);
+  assert.ok(new RegExp(socket.rulesAtCreate[0].condition.regexFilter).test('wss://chat.test/socket'));
+  assert.ok(!new RegExp(socket.rulesAtCreate[0].condition.regexFilter).test('wss://chat.test/other'));
   socket.open();
   await flush();
   assert.equal(sessionRules.size, 0, 'cookie rule must be removed after the handshake');
@@ -123,4 +124,38 @@ test('COOKIE-7 Set-Cookie on the WebSocket handshake must reach the client in th
 
 test('COOKIE-8 repeated response headers must be written as one line per value', () => {
   assert.equal(serializeHeaders({ 'set-cookie': ['a=1', 'b=2'], 'x-n': 'y' }), 'set-cookie: a=1\r\nset-cookie: b=2\r\nx-n: y');
+});
+
+test('COOKIE-9 requests with different cookies on one host must not wait for each other', async () => {
+  const calls = [];
+  const e = await extension({ fetch: async (url) => {
+    calls.push(url);
+    return url.endsWith('/first') ? new Promise(() => {}) : emptyResponse();
+  } });
+  await e.port.onMessage.emit({ id: 'first', url: 'https://example.test/first', method: 'GET', headers: { cookie: 'a=1' } });
+  await e.port.onMessage.emit({ id: 'second', url: 'https://example.test/second', method: 'GET', headers: { cookie: 'b=2' } });
+  await flush();
+  assert.deepEqual(calls, ['https://example.test/first', 'https://example.test/second']);
+});
+
+test('COOKIE-10 waiting for another request with the same URL must not use the response-header budget', async () => {
+  const calls = [];
+  let finishFirst;
+  const e = await extension({ fetch: async (url) => {
+    calls.push(url);
+    if (calls.length === 1) return new Promise((resolve) => { finishFirst = () => resolve(emptyResponse()); });
+    return emptyResponse();
+  } });
+  await e.port.onMessage.emit({ id: 'first', url: 'https://example.test/same', method: 'GET', headers: { cookie: 'a=1' } });
+  await e.port.onMessage.emit({ id: 'second', url: 'https://example.test/same', method: 'GET', headers: { cookie: 'b=2' } });
+  await flush();
+  e.time.advance(50_000);
+  await flush();
+  assert.equal(calls.length, 1, 'second request must wait for the first cookie rule');
+  assert.equal(e.sent.some(m => m.id === 'second' && m.error), false, 'waiting was counted as a timeout');
+  finishFirst();
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(e.sent.some(m => m.id === 'second' && m.error), false);
+  assert.ok(e.sent.some(m => m.id === 'second' && m.stream === 'start'));
 });

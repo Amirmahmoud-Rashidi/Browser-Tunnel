@@ -191,9 +191,8 @@ test('BUG-20 Cookie header from the browser client must reach the target through
     // rule scoped to this extension's XHR/fetch requests can set it.
     const headers = Object.fromEntries(Object.entries(options.headers || {})
       .filter(([name]) => name.toLowerCase() !== 'cookie'));
-    const host = new URL(url).hostname;
     for (const { condition, action } of e.chrome.declarativeNetRequest.sessionRules.values()) {
-      if (condition.requestDomains.includes(host) && condition.initiatorDomains.includes(e.chrome.runtime.id)
+      if (new RegExp(condition.regexFilter).test(url) && condition.initiatorDomains.includes(e.chrome.runtime.id)
         && condition.resourceTypes.includes('xmlhttprequest')) {
         for (const h of action.requestHeaders) headers[h.header] = h.value;
       }
