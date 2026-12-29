@@ -1,6 +1,6 @@
 {
   "name": "chrometunnel",
-  "version": "1.0.0",
+  "version": "2.3",
   "description": "Routes HTTP/HTTPS/WebSocket traffic from CLI tools through Chrome network stack",
   "private": true,
   "scripts": {

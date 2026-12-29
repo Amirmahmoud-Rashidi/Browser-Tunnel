@@ -1,6 +1,6 @@
 {
   "name": "native-host",
-  "version": "2.2",
+  "version": "2.3",
   "description": "",
   "main": "host.js",
   "scripts": {

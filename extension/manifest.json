@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "chrometunnel",
-  "version": "2.2",
+  "version": "2.3",
   "description": "Tunnels HTTP/HTTPS traffic from CLI tools (git, npm, pip) and other apps through Chrome's network stack, so it passes through whatever proxy extension (VPN, etc.) Chrome is using.",
   "permissions": ["nativeMessaging", "alarms", "storage", "declarativeNetRequest", "webRequest"],
   "host_permissions": ["<all_urls>"],
