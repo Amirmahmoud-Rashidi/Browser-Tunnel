@@ -63,18 +63,72 @@ the local TLS connection. WebSocket connections are relayed as live sessions.
 - Windows (the native-host registration script and registry setup are
   Windows-specific)
 - Google Chrome
-- Node.js and npm
+- Node.js and npm for manual setup or development; the automatic release bundles its runtime
 - A Chrome proxy/VPN extension configured if you want requests to use one
+# Setup (Automatic Installer)
 
-## Setup
+This installation path is separate from the manual setup below. It leaves the
+manual installer and its `native-host/ca/` location unchanged. The automatic
+release includes a self-contained Node.js runtime; users do not need Node.js.
 
-### 1. Load the Chrome extension
+## Install
+
+1. Put the complete release folder in a location writable by your Windows user.
+  Keep the folder there while using Chrome Tunnel; the extension, host, and CA
+  use paths beside the setup executable.
+2. Run `ChromeTunnel-Setup.exe`. In `chrome://extensions`, enable Developer
+  mode and choose **Load unpacked** for the adjacent `extension/` folder. Chrome
+  does not allow this unpacked extension to be installed silently.
+3. Enter the 32-character extension ID shown by Chrome in the installer.
+
+The installer registers the native host for the current Windows user. Chrome
+can have only one registered host with this name; if another installation is
+registered, the installer asks before replacing its registration. It does not
+remove the other installation's files. Fully restart Chrome so it discovers
+the registration. When the extension starts the host, it creates or loads the
+CA at `native-host/ca/` beside the setup. The installer verifies the CA and asks
+before importing its certificate into the current user's Trusted Root store.
+The CA private key is not imported.
+
+After the host is registered, setup creates `ChromeTunnel-Uninstall.cmd` beside it.
+To uninstall, first remove the unpacked extension from `chrome://extensions`,
+then double-click the script and confirm the extension has been removed. It
+launches the existing setup EXE, which must remain in the folder. The uninstaller
+then unregisters this installation and stops only its own host process. It asks
+whether to remove this CA certificate from the current user's trust store; it
+does not stop Chrome or unrelated Node.js processes. It does not delete files, CA files/private key, or logs. After the uninstaller closes,
+manually delete the release folder if desired. Logs remain at
+`%LOCALAPPDATA%\chrometunnel\logs`.
+
+## Update
+
+Automatic upgrades are not supported. Remove the old extension from Chrome
+first, then run the old uninstaller and manually delete the old release folder
+after it closes. Install the new release afterwards. If you remove the old CA
+certificate/files, clients configured with a custom CA bundle must be updated
+to trust the new CA. This automatic installer does not migrate older AppData-
+based installations.
+
+## Unsigned executable
+
+The generated installer is not code-signed. Windows may show SmartScreen or
+another security warning; only proceed when the EXE came from a source you
+trust. Depending on Windows version, reputation, or organization policy, the
+**Run anyway** option may be unavailable. This installer cannot override that
+policy or make an unsigned executable appear signed.
+
+The manual installation path remains available separately, including its
+existing CA files and PowerShell registration script.
+
+# Setup(Manually)
+
+## 1. Load the Chrome extension
 
 1. Open `chrome://extensions` and enable **Developer mode**.
 2. Choose **Load unpacked** and select this repository's `extension/` folder.
 3. Copy the extension ID shown on the extension card.
 
-### 2. Install and register the native host
+## 2. Install and register the native host
 
 From the repository root, install the native-host dependency:
 
@@ -100,7 +154,7 @@ your current user:
 Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
 ```
 
-### 3. Trust the local CA for HTTPS
+## 3. Trust the local CA for HTTPS
 
 The native host creates its local CA on startup. After Chrome has started the
 host, import `native-host/ca/ca-cert.pem` into the Windows **Current User** →
@@ -115,7 +169,7 @@ connections, which the native host decrypts before relaying through Chrome.
 Keep `native-host/ca/ca-key.pem` private. Removing the project does not remove
 the certificate from the Windows trust store; see [Uninstall](#uninstall).
 
-### 4. Configure clients
+## 4. Configure clients
 
 The proxy listens only on the loopback interface. Examples for PowerShell:
 
@@ -247,7 +301,7 @@ tests/
   regressions/               Regression cases
 ```
 
-## Uninstall
+# Uninstall
 
 1. Remove Chrome Tunnel from `chrome://extensions`.
 2. Remove the native messaging registration:
