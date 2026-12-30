@@ -2,6 +2,7 @@
 const fs = require("fs");
 const { LOG_DIR, LOG_FILES } = require("./log-paths");
 const { listBusyPorts, checkPortFree } = require("./port-tools");
+const { validTimeouts } = require("./settings");
 
 const ROUTES = new Set(["chrome", "direct"]);
 
@@ -27,6 +28,9 @@ async function handleControlMessage(message, {
   const state = () => ({ ...dispatcher.getState(), logDir });
 
   if (message.control === "setSettings") {
+    if (message.timeouts !== undefined && !validTimeouts(message.timeouts)) {
+      return reply({ ok: false, error: "Invalid timeout settings." });
+    }
     if (message.route !== undefined && !ROUTES.has(message.route)) {
       return reply({ ok: false, error: `Unknown route: ${message.route}` });
     }
@@ -38,11 +42,14 @@ async function handleControlMessage(message, {
       }
     }
     if (message.route !== undefined) dispatcher.setRoute(message.route);
+    if (message.timeouts !== undefined) dispatcher.setTimeouts(message.timeouts);
     if (message.port !== undefined && message.port !== current) dispatcher.setPort(message.port);
     if (message.listening === true) dispatcher.listen();
     else if (message.listening === false) dispatcher.close();
     return reply({ ok: true, state: state() });
   }
+
+  if (message.control === "getMonitor") return reply({ ok: true, monitor: dispatcher.getMonitor() });
 
   if (message.control === "listPorts") {
     try {

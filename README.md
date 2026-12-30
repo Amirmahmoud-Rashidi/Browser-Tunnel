@@ -58,6 +58,45 @@ terminates TLS locally with a generated, per-domain certificate, forwards the
 decrypted HTTP request through the extension, and returns the response over
 the local TLS connection. WebSocket connections are relayed as live sessions.
 
+## Extension controls
+
+The popup supports Persian, English, Spanish, French, German and Simplified
+Chinese. Language selection changes only the extension interface, not logs or
+program output. The language can also be changed while the host is disconnected.
+
+Open **Advanced** to configure timeouts and concurrent Chrome fetch starts.
+Each setting has a hoverable and keyboard-accessible help button. The default
+preset restores the original values; the shorter and longer presets halve or
+double each value within the permitted range. Individual values can also be
+entered in seconds. Save applies them to new operations; existing requests
+retain their original deadlines. Timeouts range from 0.1 to 3600 seconds,
+except the Chrome keep-alive alarm, whose minimum is 30 seconds. The host must
+be connected to save advanced settings.
+
+The concurrency limit is 1–64 and defaults to 6. It limits Chrome fetch starts
+until response headers arrive; streaming response bodies do not occupy a slot.
+Direct requests and WebSockets are not limited by this setting. The original
+limit of six is an application-wide limit in the extension, not a universal
+Chrome fetch limit. Chrome and upstream servers may impose their own
+per-origin, protocol, connection or rate limits.
+
+The configurable operational timers cover the queue, normal and streaming
+response phases, direct requests, relay fallback and delivery grace, WebSocket
+handshake and inactivity, client backpressure, cookie capture, host control
+replies, reconnection, listener retries, protocol detection, HTTPS keep-alive
+and the Chrome connection-check alarm. Preserving the default preset retains
+the previous timeouts, including 45 seconds for normal request phases and
+180/180/90 seconds for streaming headers/first chunk/inactivity.
+
+**Monitoring** displays sent and received bytes and queued/active HTTP
+requests for both Chrome and direct routes. Bytes are measured at the local
+client sockets, so they include protocol and local TLS overhead, not just
+application payload; they also include local WebSocket and PAC traffic.
+Counters are in memory and reset when the host restarts. The request list
+shows up to 100 live HTTP requests by method, host, phase and age, without
+paths, query strings, headers or bodies. WebSocket connections are included
+in the byte totals but not the request list.
+
 ## Requirements
 
 - Windows (the native-host registration script and registry setup are

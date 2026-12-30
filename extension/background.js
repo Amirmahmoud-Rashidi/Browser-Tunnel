@@ -14,6 +14,16 @@ const NATIVE_HOST_NAME = "local.chrometunnel.host";
 const SESSION_KEY_CONNECTED = "chrometunnel_connected";
 const SETTINGS_KEY = "chrometunnel_settings";
 const DEFAULT_SETTINGS = Object.freeze({ listening: true, route: "chrome", port: 8765 });
+const DEFAULT_TIMEOUTS = Object.freeze({
+  queue: 45000, normalHeaders: 45000, normalFirst: 45000, normalIdle: 45000,
+  streamHeaders: 180000, streamFirst: 180000, streamIdle: 90000,
+  directIdle: 60000, relayFallback: 60000, relayGrace: 15000,
+  wsHandshake: 45000, wsIdle: 120000, backpressure: 120000,
+  cookieCapture: 500, hostControl: 5000, reconnect: 2000, listenRetry: 500,
+  sniff: 10000, keepAlive: 60000, alarm: 60000,
+});
+const LANGUAGES = new Set(["en", "fa", "es", "fr", "de", "zh"]);
+let operationalSettings = { concurrency: 6, timeouts: { ...DEFAULT_TIMEOUTS } };
 const ROUTES = new Set(["chrome", "direct"]);
 const LOG_NAMES = new Set(["requests", "host", "folder"]);
 let hostState = null;
@@ -91,12 +101,6 @@ function createBoundedReassembler(byteLength) {
 const nativeEncoder = new TextEncoder();
 const nativeByteLength = text => nativeEncoder.encode(text).byteLength;
 const incomingReassembler = createBoundedReassembler(nativeByteLength);
-
-const QUEUE_TIMEOUT_MS = 45_000;
-const REQUEST_TIMEOUTS = Object.freeze({
-  normal: Object.freeze({ headersMs: 45_000, firstChunkMs: 45_000, idleMs: 45_000 }),
-  stream: Object.freeze({ headersMs: 180_000, firstChunkMs: 180_000, idleMs: 90_000 }),
-});
 
 function getHeader(headers, name) {
   const entry = Object.entries(headers || {}).find(
@@ -202,7 +206,6 @@ async function releaseCookieRule(rule) {
 // extension's requests. A call is matched to its request by method and URL the first
 // time webRequest reports it; two identical requests in flight could swap cookies.
 const EXTENSION_ORIGIN = `chrome-extension://${chrome.runtime.id}`;
-const COOKIE_CAPTURE_WAIT_MS = 500;
 const EXTENSION_REQUEST_FILTER = { urls: ["<all_urls>"], types: ["xmlhttprequest", "websocket", "other"] };
 const pendingCaptures = [];
 const capturesByRequest = new Map(); // webRequest requestId -> capture
@@ -229,10 +232,10 @@ function endCapture(capture) {
 }
 
 // webRequest can report the response after fetch() resolves, so wait briefly for it.
-async function collectSetCookies(capture) {
+async function collectSetCookies(capture, waitMs) {
   if (capture.requestId !== null && !capture.headersSeen) {
     let timer;
-    const grace = new Promise((resolve) => { timer = setTimeout(resolve, COOKIE_CAPTURE_WAIT_MS); });
+    const grace = new Promise((resolve) => { timer = setTimeout(resolve, waitMs); });
     await Promise.race([capture.seen, grace]);
     clearTimeout(timer);
   }
@@ -305,22 +308,21 @@ const pendingFailures = new Map();
 // In-flight responses by request id, targeted by native pause, resume, and cancel.
 const activeResponses = new Map();
 
-const MAX_CONCURRENT_FETCHES = 6;
 let activeFetchCount = 0;
 const fetchQueue = [];
 
-function runWithConcurrencyLimit(task, onQueueTimeout) {
+function runWithConcurrencyLimit(task, onQueueTimeout, queueTimeoutMs) {
   const entry = { task, timer: null, expiresAt: null, onQueueTimeout };
-  if (activeFetchCount < MAX_CONCURRENT_FETCHES) {
+  if (activeFetchCount < operationalSettings.concurrency && fetchQueue.length === 0) {
     startFetchTask(entry);
   } else {
-    entry.expiresAt = Date.now() + QUEUE_TIMEOUT_MS;
+    entry.expiresAt = Date.now() + queueTimeoutMs;
     entry.timer = setTimeout(() => {
       const index = fetchQueue.indexOf(entry);
       if (index === -1) return;
       fetchQueue.splice(index, 1);
       onQueueTimeout();
-    }, QUEUE_TIMEOUT_MS);
+    }, queueTimeoutMs);
     fetchQueue.push(entry);
   }
 }
@@ -342,11 +344,16 @@ function startFetchTask(entry) {
       if (released) return;
       released = true;
       activeFetchCount--;
-      const next = fetchQueue.shift();
-      if (next) startFetchTask(next);
+      drainFetchQueue();
     };
     entry.task(releaseSlot).finally(releaseSlot);
     return;
+  }
+}
+
+function drainFetchQueue() {
+  while (activeFetchCount < operationalSettings.concurrency && fetchQueue.length) {
+    startFetchTask(fetchQueue.shift());
   }
 }
 
@@ -558,14 +565,30 @@ function isValidPort(value) {
   return Number.isInteger(value) && value >= 1024 && value <= 65535;
 }
 
+function validTimeouts(value) {
+  return value && typeof value === "object" &&
+    Object.keys(value).length === Object.keys(DEFAULT_TIMEOUTS).length &&
+    Object.keys(DEFAULT_TIMEOUTS).every((key) =>
+      Number.isInteger(value[key]) && value[key] >= (key === "alarm" ? 30000 : 100) &&
+      value[key] <= 3600000);
+}
+
 async function loadSettings() {
   const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] || {};
   return {
     listening: typeof stored.listening === "boolean" ? stored.listening : DEFAULT_SETTINGS.listening,
     route: ROUTES.has(stored.route) ? stored.route : DEFAULT_SETTINGS.route,
     port: isValidPort(stored.port) ? stored.port : DEFAULT_SETTINGS.port,
+    language: LANGUAGES.has(stored.language) ? stored.language : "fa",
+    concurrency: Number.isInteger(stored.concurrency) && stored.concurrency >= 1 && stored.concurrency <= 64 ? stored.concurrency : 6,
+    timeouts: validTimeouts(stored.timeouts) ? stored.timeouts : { ...DEFAULT_TIMEOUTS },
   };
 }
+
+const settingsReady = loadSettings().then((settings) => {
+  operationalSettings = settings;
+  chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: settings.timeouts.alarm / 60000 });
+});
 
 function sendControl(message) {
   if (!port) return false;
@@ -579,7 +602,7 @@ function sendControl(message) {
 }
 
 // Resolves with the host reply that carries the same id; times out so the popup never hangs.
-function askHost(control, fields = {}, timeoutMs = 5000) {
+function askHost(control, fields = {}, timeoutMs = operationalSettings.timeouts.hostControl) {
   if (!port) return Promise.resolve({ ok: false, error: "Chrome native host is not connected." });
   const id = `ctl-${nextRequestId++}`;
   return new Promise((resolve) => {
@@ -609,11 +632,14 @@ function handleControlReply(message) {
 }
 
 async function sendSettingsToHost() {
-  sendControl({ control: "setSettings", ...(await loadSettings()) });
+  const settings = await loadSettings();
+  operationalSettings = settings;
+  chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: settings.timeouts.alarm / 60000 });
+  sendControl({ control: "setSettings", ...settings });
 }
 
 async function currentState() {
-  return { settings: await loadSettings(), host: hostState, error: hostError, connected: port !== null };
+  return { settings: await loadSettings(), timeoutDefaults: DEFAULT_TIMEOUTS, host: hostState, error: hostError, connected: port !== null };
 }
 
 async function handlePopupMessage(message) {
@@ -625,11 +651,33 @@ async function handlePopupMessage(message) {
       if (!isValidPort(message.port)) return { ...(await currentState()), error: "Port must be between 1024 and 65535." };
       next.port = message.port;
     }
+    if (message.language !== undefined) {
+      if (!LANGUAGES.has(message.language)) return { ...(await currentState()), error: "Unknown language." };
+      next.language = message.language;
+    }
+    if (message.concurrency !== undefined) {
+      if (!Number.isInteger(message.concurrency) || message.concurrency < 1 || message.concurrency > 64) return { ...(await currentState()), error: "Concurrency must be between 1 and 64." };
+      next.concurrency = message.concurrency;
+    }
+    if (message.timeouts !== undefined) {
+      if (!validTimeouts(message.timeouts)) return { ...(await currentState()), error: "Invalid timeout settings." };
+      next.timeouts = { ...message.timeouts };
+    }
+    if (message.language !== undefined && Object.keys(message).every((key) => key === "type" || key === "language")) {
+      await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+      return currentState();
+    }
     const reply = await askHost("setSettings", next);
     if (!reply.ok) return { ...(await currentState()), error: reply.error };
     await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    operationalSettings = next;
+    chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: next.timeouts.alarm / 60000 });
+    drainFetchQueue();
     hostState = reply.state || hostState;
     hostError = null;
+  } else if (message.type === "getMonitor") {
+    const reply = await askHost("getMonitor");
+    return reply.ok ? { monitor: reply.monitor } : { error: reply.error };
   } else if (message.type === "listPorts") {
     const reply = await askHost("listPorts");
     return reply.ok ? { busy: reply.busy, current: reply.current } : { error: reply.error };
@@ -647,13 +695,20 @@ async function handlePopupMessage(message) {
   return currentState();
 }
 
+let settingsChanges = Promise.resolve();
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  handlePopupMessage(message || {}).then(sendResponse, (err) => sendResponse({ error: String(err) }));
+  const request = message || {};
+  const result = request.type === "setSettings"
+    ? settingsChanges.then(() => handlePopupMessage(request))
+    : handlePopupMessage(request);
+  if (request.type === "setSettings") settingsChanges = result.then(() => undefined, () => undefined);
+  result.then(sendResponse, (err) => sendResponse({ error: String(err) }));
   return true;
 });
 
 // ---- Native messaging connection ----------------------------------------
 async function ensureConnected() {
+  await settingsReady;
   if (port) return;
   if (connectInFlight) return;
 
@@ -686,7 +741,7 @@ function connect() {
     port = null;
     hostState = null;
     chrome.storage.session.set({ [SESSION_KEY_CONNECTED]: false });
-    setTimeout(ensureConnected, 2000);
+    setTimeout(ensureConnected, operationalSettings.timeouts.reconnect);
   });
 
   console.log("[chrometunnel] connected to native host:", NATIVE_HOST_NAME);
@@ -804,15 +859,20 @@ async function handleNativeMessage(message) {
 
   const receivedAt = Date.now();
   let requestType = getRequestType(message);
+  const timeouts = { ...operationalSettings.timeouts };
+  const policies = {
+    normal: { headersMs: timeouts.normalHeaders, firstChunkMs: timeouts.normalFirst, idleMs: timeouts.normalIdle },
+    stream: { headersMs: timeouts.streamHeaders, firstChunkMs: timeouts.streamFirst, idleMs: timeouts.streamIdle },
+  };
 
   // Progress messages carry the active deadline to the native watchdog. They
   // are sent only on phase changes, not as heartbeats that could hide a stall.
-  sendToNative({ id, progress: "queued", requestType, timeoutMs: QUEUE_TIMEOUT_MS });
+  sendToNative({ id, progress: "queued", requestType, timeoutMs: timeouts.queue });
 
   runWithConcurrencyLimit(async (releaseSlot) => {
     let fetchStartedAt = Date.now();
     const queueMs = fetchStartedAt - receivedAt;
-    let policy = REQUEST_TIMEOUTS[requestType];
+    let policy = policies[requestType];
     let headersMs = null;
     const controller = new AbortController();
     const flow = { paused: false, cancelled: false, wake: null, controller };
@@ -860,7 +920,7 @@ async function handleNativeMessage(message) {
       }
       headersMs = Date.now() - fetchStartedAt;
       releaseSlot();
-      const setCookies = await collectSetCookies(capture);
+      const setCookies = await collectSetCookies(capture, timeouts.cookieCapture);
 
       const responseHeaders = {};
       for (const [key, value] of response.headers.entries()) {
@@ -872,7 +932,7 @@ async function handleNativeMessage(message) {
       // timeouts; only request-side hints can extend the earlier header wait.
       if (isStreamingContentType(getHeader(responseHeaders, "content-type"))) {
         requestType = "stream";
-        policy = REQUEST_TIMEOUTS.stream;
+        policy = policies.stream;
       }
 
       // Headers can arrive before the model generates its first output. Give
@@ -958,9 +1018,9 @@ async function handleNativeMessage(message) {
     sendToNative({
       id,
       error: `Request timed out while waiting in extension fetch queue ` +
-        `(type=${requestType}; limitMs=${QUEUE_TIMEOUT_MS}; queueMs=${Date.now() - receivedAt}).`,
+        `(type=${requestType}; limitMs=${timeouts.queue}; queueMs=${Date.now() - receivedAt}).`,
     });
-  });
+  }, timeouts.queue);
 }
 
 function handleFlowControl(id, action) {

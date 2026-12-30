@@ -22,6 +22,7 @@ const httpsProtocol = require("../protocols/https");
 const wsProtocol = require("../protocols/ws");
 const socks5Protocol = require("../protocols/socks5");
 const { relayDirect } = require("./direct-relay");
+const { DEFAULT_TIMEOUTS, validTimeouts } = require("./settings");
 
 /**
  * @param {object} opts
@@ -33,6 +34,8 @@ const { relayDirect } = require("./direct-relay");
  * @returns {{ server: net.Server, handleExtensionResponse: (msg: object) => void, listen: () => void, close: () => void, setRoute: (mode: string) => void, setPort: (port: number) => void, getState: () => object }}
  */
 function createDispatcher({ port, sendToExtension, route = "chrome", onStateChange = () => {} }) {
+  let timeouts = { ...DEFAULT_TIMEOUTS };
+  const getTimeouts = () => timeouts;
   const {
     relayToExtension: relayViaChrome,
     relayWsOpen,
@@ -40,10 +43,33 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     relayWsControl,
     onWsInbound,
     handleExtensionResponse,
-  } = createRelay({ sendToExtension });
+  } = createRelay({ sendToExtension, getTimeouts });
   let routeMode = route;
   let currentPort = port;
-  const relayToExtension = (options) => (routeMode === "direct" ? relayDirect(options) : relayViaChrome(options));
+  const requests = new Map();
+  let nextMonitorId = 0;
+  const relayToExtension = (options) => {
+    const route = routeMode;
+    const id = ++nextMonitorId;
+    let host = "";
+    try { host = new URL(options.url).host; } catch { host = ""; }
+    const item = { method: options.method || "GET", host, route, phase: route === "direct" ? "fetching" : "bridge", startedAt: Date.now() };
+    requests.set(id, item);
+    const wrapped = {
+      ...options,
+      idleTimeoutMs: timeouts.directIdle,
+      onPhase: (phase) => { item.phase = phase; },
+      onResponseStart: (...args) => { item.phase = "first-chunk"; return options.onResponseStart(...args); },
+      onResponseChunk: (...args) => { item.phase = "body"; return options.onResponseChunk(...args); },
+    };
+    try {
+      return Promise.resolve(route === "direct" ? relayDirect(wrapped) : relayViaChrome(wrapped))
+        .finally(() => requests.delete(id));
+    } catch (error) {
+      requests.delete(id);
+      throw error;
+    }
+  };
   const isDirect = () => routeMode === "direct";
 
   // WebSocket client sockets, keyed by the relay id. protocols/ws
@@ -65,6 +91,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     relayWsControl,
     wsTargets: wsClientTargets,
     upgrades,
+    getTimeouts,
   });
   const wsOptions = { relayWsOpen, relayWsMessage, relayWsControl, wsTargets: wsClientTargets, isDirect };
   wsProtocol.attach(httpServer, wsOptions);
@@ -79,6 +106,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
   // Outer TCP server multiplexes connections between SOCKS5 and HTTP protocols.
   const server = net.createServer((socket) => {
     sniff(socket, {
+      timeoutMs: timeouts.sniff,
       onSocks5: (sock, chunk) => {
         socks5Protocol.handleConnection(sock, chunk, {
           relayToExtension,
@@ -86,6 +114,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
           handleDecryptedHttpStream,
           wsClientTargets,
           upgrades,
+          getTimeouts,
         });
       },
       onHttp: (sock) => {
@@ -95,10 +124,27 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
   });
 
   const sockets = new Set();
+  let closedReceived = 0;
+  let closedSent = 0;
   server.on("connection", (socket) => {
     sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
+    socket.once("close", () => {
+      if (!sockets.delete(socket)) return;
+      closedReceived += socket.bytesRead;
+      closedSent += socket.bytesWritten;
+    });
   });
+
+  function getMonitor() {
+    let sent = closedReceived, received = closedSent;
+    for (const socket of sockets) {
+      sent += socket.bytesRead;
+      received += socket.bytesWritten;
+    }
+    const all = [...requests.values()];
+    const queued = all.filter((item) => item.phase === "queued").length;
+    return { sent, received, queued, active: all.length - queued, requests: all.slice(0, 100) };
+  }
 
   // Wire inbound (extension → client) WebSocket traffic to the protocol
   // module so the right client socket gets the bytes/close.
@@ -126,6 +172,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
   const MAX_LISTEN_ATTEMPTS = 5;
   let wantListening = false;
   let listenAttempts = 0;
+  let listenRetryMs = timeouts.listenRetry;
   let listenPending = false;
   let retryTimer = null;
   let listenError = null;
@@ -160,7 +207,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
   server.on("error", (err) => {
     listenPending = false;
     if (err.code === "EADDRINUSE" && wantListening && listenAttempts < MAX_LISTEN_ATTEMPTS) {
-      const delayMs = 500 * listenAttempts;
+      const delayMs = listenRetryMs * listenAttempts;
       console.error(
         `[dispatcher] port ${currentPort} still in use (attempt ${listenAttempts}/${MAX_LISTEN_ATTEMPTS}), ` +
           `retrying in ${delayMs}ms...`
@@ -180,6 +227,7 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     wantListening = true;
     if (server.listening || listenPending || retryTimer) return;
     listenAttempts = 0;
+    listenRetryMs = timeouts.listenRetry;
     listenError = null;
     tryListen();
   }
@@ -191,7 +239,6 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = null;
     for (const socket of sockets) socket.destroy();
-    sockets.clear();
     if (server.listening) server.close();
     emitState();
   }
@@ -210,9 +257,14 @@ function createDispatcher({ port, sendToExtension, route = "chrome", onStateChan
     if (wasWanted) listen();
   }
 
+  function setTimeouts(next) {
+    if (!validTimeouts(next)) throw new Error("Invalid timeout settings.");
+    timeouts = { ...next };
+  }
+
   listen();
 
-  return { server, handleExtensionResponse, listen, close, setRoute, setPort, getState };
+  return { server, handleExtensionResponse, listen, close, setRoute, setPort, getState, getMonitor, setTimeouts };
 }
 
 module.exports = { createDispatcher };

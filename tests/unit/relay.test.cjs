@@ -39,6 +39,16 @@ test('stream startup announcement permits 180 seconds plus delivery grace', asyn
   relay.handleExtensionResponse({ id: sent[0].id, status: 200 });
   assert.equal((await p).status, 200);
 });
+test('custom host grace supports deadlines longer than the old five-minute cap', async () => {
+  const time = clock(), sent = [];
+  const { createRelay } = load('native-host/core/relay.js', { globals: time });
+  const defaults = require('../../native-host/core/settings').DEFAULT_TIMEOUTS;
+  const relay = createRelay({ sendToExtension: m => sent.push(m), getTimeouts: () => ({ ...defaults, relayGrace: 2000 }) });
+  const p = relay.relayToExtension(request), check = assert.rejects(p, /302001ms/);
+  relay.handleExtensionResponse({ id: sent[0].id, progress: 'fetching', timeoutMs: 300001 });
+  time.advance(302001);
+  await check;
+});
 test('duplicate progress does not extend a stalled request', async () => {
   const { relay, time, sent } = setup();
   const p = relay.relayToExtension(request), check = assert.rejects(p, /phase=headers/);
@@ -55,7 +65,7 @@ test('empty body chunks do not keep a stalled stream alive', async () => {
   time.advance(1000); await check;
 });
 test('invalid announced deadlines use the finite default', async () => {
-  for (const value of [-1, 0, 300001, '180000', 1.5]) {
+  for (const value of [-1, 0, 3600001, '180000', 1.5]) {
     const { relay, time, sent } = setup();
     const p = relay.relayToExtension(request), check = assert.rejects(p, /60000ms/);
     relay.handleExtensionResponse({ id: sent[0].id, progress: 'fetching', timeoutMs: value });

@@ -100,6 +100,52 @@ test('queued POST expires without later executing upstream', async () => {
   for (const d of waiters) d.resolve(new Response(null, { status: 204 })); await flush();
   assert.equal(started.length, 6); assert.equal(e.time.timers.size, 0);
 });
+test('changing concurrency drains FIFO on increases and waits for active slots on decreases', async () => {
+  const started = [], waiters = [];
+  const e = await extension({ fetch: url => {
+    started.push(url); const d = deferred(); waiters.push(d); return d.promise;
+  } });
+  async function setConcurrency(concurrency) {
+    const saving = e.call('handlePopupMessage', { type: 'setSettings', concurrency });
+    await flush();
+    const message = e.sent.at(-1);
+    await e.port.onMessage.emit({ control: 'reply', id: message.id, ok: true });
+    await saving;
+  }
+  await setConcurrency(1);
+  for (let i = 0; i < 3; i++) await e.port.onMessage.emit({ ...job, id: String(i), url: `${job.url}/${i}` });
+  assert.equal(started.length, 1);
+  await setConcurrency(2);
+  assert.deepEqual(started, [`${job.url}/0`, `${job.url}/1`]);
+  await setConcurrency(1);
+  waiters[0].resolve(new Response(null, { status: 204 })); await flush();
+  assert.equal(started.length, 2);
+  waiters[1].resolve(new Response(null, { status: 204 })); await flush();
+  assert.equal(started[2], `${job.url}/2`);
+  waiters[2].resolve(new Response(null, { status: 204 })); await flush();
+  assert.equal(e.time.timers.size, 0);
+});
+test('custom timeout is applied to new requests and rejects invalid settings', async () => {
+  let signal;
+  const e = await extension({ fetch: (url, options) => new Promise((resolve, reject) => {
+    signal = options.signal;
+    signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+  }) });
+  const defaults = JSON.parse(JSON.stringify(e.get('DEFAULT_TIMEOUTS')));
+  assert.deepEqual(defaults, require('../../native-host/core/settings').DEFAULT_TIMEOUTS);
+  const invalid = await e.call('handlePopupMessage', { type: 'setSettings', concurrency: 65 });
+  assert.match(invalid.error, /between 1 and 64/);
+  const invalidTimeout = await e.call('handlePopupMessage', { type: 'setSettings', timeouts: { ...defaults, alarm: 100 } });
+  assert.match(invalidTimeout.error, /Invalid timeout/);
+  const saving = e.call('handlePopupMessage', { type: 'setSettings', timeouts: { ...defaults, normalHeaders: 1000 } });
+  await flush();
+  await e.port.onMessage.emit({ control: 'reply', id: e.sent.at(-1).id, ok: true });
+  await saving;
+  await e.port.onMessage.emit(job); await flush();
+  e.time.advance(999); await flush(); assert.equal(signal.aborted, false);
+  e.time.advance(1); await flush(); assert.equal(signal.aborted, true);
+  assert.match(e.sent.at(-1).error, /limitMs=1000/);
+});
 test('network error before headers reports an ordinary error and releases slot', async () => {
   const e = await extension({ fetch: async () => { throw new Error('network unavailable'); } });
   await e.port.onMessage.emit(job); await flush();

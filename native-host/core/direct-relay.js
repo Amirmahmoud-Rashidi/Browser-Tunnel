@@ -9,7 +9,7 @@ const IDLE_TIMEOUT_MS = 60_000;
 const WS_DROPPED_HEADERS = new Set(["host", "proxy-connection", "proxy-authorization", "proxy-authenticate", "content-length"]);
 
 // Same contract as relay.relayToExtension. Redirects are returned to the client unchanged.
-function relayDirect({ url, method, headers, bodyBuffer, onResponseStart, onResponseChunk, onResponseEnd }) {
+function relayDirect({ url, method, headers, bodyBuffer, onResponseStart, onResponseChunk, onResponseEnd, idleTimeoutMs = IDLE_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const outgoing = { ...stripHopByHop(headers), "accept-encoding": "identity" };
@@ -30,7 +30,7 @@ function relayDirect({ url, method, headers, bodyBuffer, onResponseStart, onResp
       res.on("error", fail);
       res.on("close", () => { if (!res.complete) fail(new Error("Upstream closed the response early.")); });
     });
-    req.setTimeout(IDLE_TIMEOUT_MS, () => req.destroy(new Error(`Direct request idle for ${IDLE_TIMEOUT_MS}ms.`)));
+    req.setTimeout(idleTimeoutMs, () => req.destroy(new Error(`Direct request idle for ${idleTimeoutMs}ms.`)));
     req.on("error", fail);
     req.end(bodyBuffer && bodyBuffer.length > 0 ? bodyBuffer : undefined);
   });

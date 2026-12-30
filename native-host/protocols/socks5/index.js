@@ -182,7 +182,8 @@ function handleTunnel(socket, initialBuffer, target, options) {
         socket,
         relayToExtension,
         tlsState,
-        upgrades
+        upgrades,
+        options.getTimeouts
       );
     });
     tlsSocket.on("error", (err) => {

@@ -119,6 +119,48 @@ test('direct route fetches from the host without sending the request to the exte
   assert.equal(p.jobs.length, 0);
 });
 
+test('monitor tracks both routes without exposing paths and counts local socket traffic', async t => {
+  let releaseChrome;
+  const chromeWait = new Promise(resolve => { releaseChrome = resolve; });
+  t.after(() => releaseChrome(new Response('chrome')));
+  const p = await proxy(t, () => chromeWait);
+  const chromeRequest = request(p.port, { path: 'http://example.test/private?token=secret', method: 'POST', body: 'payload' });
+  for (let i = 0; i < 20 && p.getMonitor().active === 0; i++) await new Promise(resolve => setImmediate(resolve));
+  const running = p.getMonitor();
+  assert.equal(running.active, 1);
+  assert.equal(running.requests[0].host, 'example.test');
+  assert.equal(JSON.stringify(running).includes('secret'), false);
+  assert.ok(running.sent >= 7);
+  releaseChrome(new Response('chrome'));
+  await chromeRequest;
+
+  const port = await upstreamHttp(t, (req, res) => res.end('direct'));
+  p.setRoute('direct');
+  const result = await request(p.port, { path: `http://127.0.0.1:${port}/private`, method: 'POST', body: 'more' });
+  assert.equal(result.body.toString(), 'direct');
+  const final = p.getMonitor();
+  assert.equal(final.active, 0);
+  assert.ok(final.sent > running.sent);
+  assert.ok(final.received >= 'chromedirect'.length);
+});
+
+test('monitor distinguishes queued requests from active Chrome fetches', async t => {
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const p = await proxy(t, async () => { await wait; return new Response('done'); });
+  const requests = Array.from({ length: 7 }, (_, i) =>
+    request(p.port, { path: `http://example.test/${i}` }));
+  for (let i = 0; i < 100 && p.getMonitor().queued !== 1; i++) await new Promise(resolve => setImmediate(resolve));
+  const monitor = p.getMonitor();
+  assert.equal(monitor.queued, 1);
+  assert.equal(monitor.active, 6);
+  assert.equal(monitor.requests.filter(item => item.phase === 'queued').length, 1);
+  release();
+  await Promise.all(requests);
+  assert.equal(p.getMonitor().active, 0);
+});
+
 test('direct route relays WebSocket frames straight to the upstream server', async t => {
   const upstream = net.createServer(socket => {
     let greeted = false;
@@ -152,8 +194,12 @@ test('direct route relays WebSocket frames straight to the upstream server', asy
 test('popup settings are stored after the host accepts them and host state is returned', async () => {
   const e = await extension();
   await flush();
-  assert.deepEqual(e.sent.find(message => message.control === 'setSettings'),
-    { control: 'setSettings', listening: true, route: 'chrome', port: 8765 });
+  const initial = e.sent.find(message => message.control === 'setSettings');
+  assert.equal(initial.listening, true);
+  assert.equal(initial.route, 'chrome');
+  assert.equal(initial.port, 8765);
+  assert.equal(initial.concurrency, 6);
+  assert.equal(initial.timeouts.queue, 45000);
   const ask = message => new Promise(resolve => e.chrome.runtime.onMessage.emit(message, {}, resolve));
 
   const saving = ask({ type: 'setSettings', route: 'direct' });

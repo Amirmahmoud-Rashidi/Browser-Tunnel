@@ -51,7 +51,7 @@ function attach(server, options) {
       logFailedRequest({ source: "tls-socket", url: `https://${target.authority}`,
         reason: err.message, phase: state.phase });
     });
-    handleDecryptedHttpStream(tlsSocket, target.authority, clientSocket, relayToExtension, state, upgrades);
+    handleDecryptedHttpStream(tlsSocket, target.authority, clientSocket, relayToExtension, state, upgrades, options.getTimeouts);
   });
 }
 
@@ -131,7 +131,8 @@ function wantsKeepAlive(version, headers) {
 
 // Requests on one TLS connection run sequentially. Bytes received during a response
 // wait in `buffer` and are parsed only after that response completes.
-function handleDecryptedHttpStream(socket, authority, clientSocket, relayToExtension, tlsState, upgrades) {
+function handleDecryptedHttpStream(socket, authority, clientSocket, relayToExtension, tlsState, upgrades, getTimeouts) {
+  const keepAliveMs = getTimeouts ? getTimeouts().keepAlive : KEEP_ALIVE_IDLE_MS;
   let buffer = Buffer.alloc(0), busy = false, closing = false, continued = false;
   const clientOrigin = `${clientSocket.remoteAddress}:${clientSocket.remotePort}`;
   const expectedOrigin = new URL(`https://${authority}`).origin;
@@ -154,7 +155,7 @@ function handleDecryptedHttpStream(socket, authority, clientSocket, relayToExten
     busy = false;
     if (!state.keepAlive || closing || socket.destroyed) { closeSocket(); return; }
     tlsState.phase = "idle";
-    socket.setTimeout(KEEP_ALIVE_IDLE_MS);
+    socket.setTimeout(keepAliveMs);
     processBuffer();
   }
 

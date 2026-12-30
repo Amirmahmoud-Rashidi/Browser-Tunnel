@@ -14,7 +14,7 @@
       </span>
       <div>
         <h1>chrometunnel</h1>
-        <div class="muted small">پروکسی محلی</div>
+        <div class="muted small" data-i18n="localProxy">پروکسی محلی</div>
       </div>
     </div>
     <span id="connection" class="pill"><span class="dot"></span><span id="connectionText">در حال بررسی</span></span>
@@ -23,12 +23,21 @@
   <p id="alert" class="alert" hidden></p>
 
   <section class="card">
+    <label for="language" data-i18n="language">زبان</label>
+    <select id="language">
+      <option value="fa">فارسی</option><option value="en">English</option>
+      <option value="es">Español</option><option value="fr">Français</option>
+      <option value="de">Deutsch</option><option value="zh">简体中文</option>
+    </select>
+  </section>
+
+  <section class="card">
     <div class="row">
       <div>
-        <h2>پروکسی</h2>
+        <h2 data-i18n="proxy">پروکسی</h2>
         <p id="listenStatus" class="hint"></p>
       </div>
-      <label class="switch" title="روشن یا خاموش کردن پورت">
+      <label class="switch" data-title="toggleProxy" title="روشن یا خاموش کردن پورت">
         <input type="checkbox" id="listening">
         <span class="track"><span class="thumb"></span></span>
       </label>
@@ -36,48 +45,79 @@
   </section>
 
   <section class="card">
-    <h2>پورت</h2>
+    <h2 data-i18n="port">پورت</h2>
     <div class="port-now">
-      <span class="muted">پورت فعلی</span>
+      <span class="muted" data-i18n="currentPort">پورت فعلی</span>
       <strong id="currentPort" class="mono">-</strong>
     </div>
     <div class="field">
-      <input id="portInput" type="number" inputmode="numeric" min="1024" max="65535" placeholder="مثلاً 8765" aria-label="پورت جدید">
-      <button id="checkBtn" class="btn ghost" type="button">بررسی</button>
-      <button id="saveBtn" class="btn primary" type="button" disabled>ذخیره</button>
+      <input id="portInput" type="number" inputmode="numeric" min="1024" max="65535" placeholder="8765" data-label="newPort" aria-label="پورت جدید">
+      <button id="checkBtn" class="btn ghost" type="button" data-i18n="check">بررسی</button>
+      <button id="saveBtn" class="btn primary" type="button" data-i18n="save" disabled>ذخیره</button>
     </div>
     <p id="portResult" class="result info" role="status"></p>
     <div class="chips">
-      <button id="busyBtn" class="chip" type="button">پورت‌های اشغال</button>
-      <button id="suggestBtn" class="chip" type="button">پیشنهاد پورت آزاد</button>
+      <button id="busyBtn" class="chip" type="button" data-i18n="busyPorts">پورت‌های اشغال</button>
+      <button id="suggestBtn" class="chip" type="button" data-i18n="suggestPort">پیشنهاد پورت آزاد</button>
     </div>
     <ul id="busyList" class="busy" hidden></ul>
-    <p class="hint">پس از تغییر پورت، آدرس پروکسی را در مرورگر و در npm، git و pip هم عوض کنید.</p>
+    <p class="hint" data-i18n="portHint">پس از تغییر پورت، آدرس پروکسی را در مرورگر و در npm، git و pip هم عوض کنید.</p>
   </section>
 
   <section class="card">
-    <h2>مسیر درخواست‌ها</h2>
-    <div class="segmented" role="radiogroup" aria-label="مسیر درخواست‌ها">
-      <label><input type="radio" name="route" value="chrome"><span>از طریق Chrome</span></label>
-      <label><input type="radio" name="route" value="direct"><span>مستقیم</span></label>
+    <h2 data-i18n="route">مسیر درخواست‌ها</h2>
+    <div class="segmented" role="radiogroup" data-label="route" aria-label="مسیر درخواست‌ها">
+      <label><input type="radio" name="route" value="chrome"><span data-i18n="viaChrome">از طریق Chrome</span></label>
+      <label><input type="radio" name="route" value="direct"><span data-i18n="direct">مستقیم</span></label>
     </div>
     <p id="routeNote" class="hint"></p>
   </section>
 
   <section class="card">
-    <h2>لاگ‌ها</h2>
+    <h2 data-i18n="logs">لاگ‌ها</h2>
     <div class="grid">
-      <button class="btn ghost" type="button" data-log="requests">درخواست‌های ناموفق</button>
-      <button class="btn ghost" type="button" data-log="host">لاگ host</button>
-      <button class="btn ghost wide" type="button" data-log="folder">باز کردن پوشه لاگ‌ها</button>
+      <button class="btn ghost" type="button" data-log="requests" data-i18n="failedRequests">درخواست‌های ناموفق</button>
+      <button class="btn ghost" type="button" data-log="host" data-i18n="hostLog">لاگ host</button>
+      <button class="btn ghost wide" type="button" data-log="folder" data-i18n="openLogs">باز کردن پوشه لاگ‌ها</button>
     </div>
     <div class="path">
       <code id="logDir"></code>
-      <button id="copyBtn" class="icon-btn" type="button">کپی</button>
+      <button id="copyBtn" class="icon-btn" type="button" data-i18n="copy">کپی</button>
     </div>
   </section>
 
+  <section class="card">
+    <h2 data-i18n="monitor">پایش</h2>
+    <p class="hint" data-i18n="monitorHint"></p>
+    <div id="monitorSummary" class="hint" role="status"></div>
+    <ul id="monitorList" class="busy"></ul>
+  </section>
+
+  <details class="card" id="advanced">
+    <summary data-i18n="advanced">پیشرفته</summary>
+    <p class="hint" data-i18n="advancedHint"></p>
+    <div class="advanced-row">
+      <label for="concurrency" data-i18n="concurrency"></label>
+      <button type="button" class="help" data-help="concurrency" aria-label="?">?</button>
+      <input type="number" id="concurrency" min="1" max="64" step="1">
+    </div>
+    <div class="field preset-row">
+      <label for="preset" data-i18n="preset"></label>
+      <button type="button" class="help" data-help="preset" aria-label="?">?</button>
+      <select id="preset">
+        <option value="default" data-i18n="defaultPreset"></option>
+        <option value="short" data-i18n="shortPreset"></option>
+        <option value="long" data-i18n="longPreset"></option>
+        <option value="custom" data-i18n="customPreset"></option>
+      </select>
+    </div>
+    <div id="timeoutFields"></div>
+    <button id="saveAdvanced" type="button" class="btn primary" data-i18n="save"></button>
+    <p id="advancedResult" class="result" role="status"></p>
+  </details>
+
   <div id="toast" class="toast" role="status" hidden></div>
+  <script src="translations.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -12,21 +12,15 @@
 // Without timing metadata (older extensions), keep the original 60s fallback.
 const crypto = require("crypto");
 const { stripHopByHop } = require("./headers");
+const { DEFAULT_TIMEOUTS } = require("./settings");
 
 const DEFAULT_TIMEOUT_MS = 60_000;
-const DELIVERY_GRACE_MS = 15_000;
-const MAX_EXTENSION_TIMEOUT_MS = 300_000;
+const MAX_EXTENSION_TIMEOUT_MS = 3_600_000;
 
 // WebSocket connections are long-lived; the HTTP request/response
 // timeout policy doesn't apply. Idle = no traffic in this many ms
 // (refreshed on every message). Handshake has its own shorter deadline.
-const WS_HANDSHAKE_TIMEOUT_MS = 45_000;
-const WS_IDLE_TIMEOUT_MS = 120_000;
-
-// A client that stops reading this long fails its response instead of holding an extension fetch slot.
-const PAUSE_LIMIT_MS = 120_000;
-
-function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS, getTimeouts = () => DEFAULT_TIMEOUTS }) {
   const pending = new Map();
   // Live WebSocket sessions, keyed by id. Each holds the long-lived
   // promise resolvers + bookkeeping for the inactivity timer.
@@ -43,11 +37,11 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     return entry;
   }
 
-  function announcedTimeout(message) {
+  function announcedTimeout(message, entry) {
     const ms = message.timeoutMs;
     return Number.isInteger(ms) && ms > 0 && ms <= MAX_EXTENSION_TIMEOUT_MS
-      ? ms + DELIVERY_GRACE_MS
-      : timeoutMs;
+      ? ms + entry.timeouts.relayGrace
+      : entry.timeouts.relayFallback;
   }
 
   function armInactivityTimer(id, entry, waitMs = timeoutMs) {
@@ -97,10 +91,10 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     entry.timer = setTimeout(() => {
       if (!pending.has(id)) return;
       sendFlow(id, "cancel");
-      const err = new Error(`Client did not read the response for ${PAUSE_LIMIT_MS}ms.`);
+      const err = new Error(`Client did not read the response for ${entry.timeouts.backpressure}ms.`);
       err.code = "CLIENT_BACKPRESSURE_TIMEOUT";
       failEntry(id, entry, err);
-    }, PAUSE_LIMIT_MS);
+    }, entry.timeouts.backpressure);
     sendFlow(id, "pause");
     return true;
   }
@@ -160,7 +154,8 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
         return;
       }
       entry.requestType = message.requestType;
-      armInactivityTimer(id, entry, announcedTimeout(message));
+      if (entry.onPhase) entry.onPhase(message.progress);
+      armInactivityTimer(id, entry, announcedTimeout(message, entry));
       return;
     }
 
@@ -168,7 +163,8 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
       if (entry.phase === "first-chunk" || entry.phase === "body") return;
       entry.phase = "first-chunk";
       entry.requestType = message.requestType || entry.requestType;
-      armInactivityTimer(id, entry, announcedTimeout(message));
+      if (entry.onPhase) entry.onPhase("first-chunk");
+      armInactivityTimer(id, entry, announcedTimeout(message, entry));
       callStreamHandler(id, entry, entry.onResponseStart, message);
       return;
     }
@@ -179,7 +175,8 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
         : Buffer.alloc(0);
       if (chunk.length === 0) return;
       entry.phase = "body";
-      armInactivityTimer(id, entry, announcedTimeout(message));
+      if (entry.onPhase) entry.onPhase("body");
+      armInactivityTimer(id, entry, announcedTimeout(message, entry));
       callStreamHandler(id, entry, entry.onResponseChunk, chunk);
       return;
     }
@@ -218,6 +215,7 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     onResponseStart,
     onResponseChunk,
     onResponseEnd,
+    onPhase,
   }) {
     const id = crypto.randomUUID();
     const forwardHeaders = stripHopByHop(headers);
@@ -228,12 +226,16 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     }
 
     const responsePromise = new Promise((resolve, reject) => {
+      const timeouts = { ...getTimeouts() };
+      if (timeoutMs !== DEFAULT_TIMEOUT_MS) timeouts.relayFallback = timeoutMs;
       const entry = {
         resolve,
         reject,
         timer: null,
         paused: false,
-        waitMs: timeoutMs,
+        waitMs: timeouts.relayFallback,
+        timeouts,
+        onPhase,
         phase: "bridge",
         requestType: null,
         onResponseStart,
@@ -246,7 +248,7 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
         },
       };
       pending.set(id, entry);
-      armInactivityTimer(id, entry);
+      armInactivityTimer(id, entry, timeouts.relayFallback);
     });
 
     try {
@@ -373,7 +375,7 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
           console.error("[relay] ws idle listener threw:", err);
         }
       }
-    }, WS_IDLE_TIMEOUT_MS);
+    }, session.timeouts.wsIdle);
   }
 
   function clearWsTimers(session) {
@@ -389,6 +391,7 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
 
   function relayWsOpen({ url, headers }) {
     const id = crypto.randomUUID();
+    const timeouts = { ...getTimeouts() };
     const job = {
       kind: "ws-open",
       id,
@@ -403,13 +406,14 @@ function createRelay({ sendToExtension, timeoutMs = DEFAULT_TIMEOUT_MS }) {
         wsSessions.delete(id);
         try { sendToExtension({ id, wsClose: { code: 1000, reason: "Handshake timeout" } }); } catch {}
         resolve({ id, error: "WebSocket handshake timed out" });
-      }, WS_HANDSHAKE_TIMEOUT_MS);
+      }, timeouts.wsHandshake);
 
       const session = {
         resolve,
         handshakeTimer,
         idleTimer: null,
         handshakeDone: false,
+        timeouts,
       };
       wsSessions.set(id, session);
 
