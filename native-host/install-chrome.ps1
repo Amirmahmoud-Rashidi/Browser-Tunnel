@@ -1,14 +1,14 @@
 ﻿<#
 .SYNOPSIS
-  Installs the chrometunnel native messaging host for Chrome.
+  Installs the Browser Tunnel native messaging host for Chrome.
 
 .DESCRIPTION
-  1. Fills in local.chrometunnel.host.json with:
+  1. Fills in local.browsertunnel.chrome.host.json with:
        - the absolute path to host.bat in THIS folder
        - the Chrome extension ID you provide
   2. Writes that resolved manifest path into the Windows registry so Chrome
      can find it:
-       HKCU\Software\Google\Chrome\NativeMessagingHosts\local.chrometunnel.host
+       HKCU\Software\Google\Chrome\NativeMessagingHosts\com.rashidi.browsertunnel
 
 .PARAMETER ExtensionId
   The ID Chrome assigned when you loaded the unpacked extension
@@ -17,7 +17,7 @@
   Chrome will refuse the native messaging connection.
 
 .EXAMPLE
-  .\install.ps1 -ExtensionId "abcdefghijklmnopqrstuvwxyzabcdef"
+  .\install-chrome.ps1 -ExtensionId "abcdefghijklmnopqrstuvwxyzabcdef"
 #>
 
 param(
@@ -28,11 +28,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$manifestPath = Join-Path $scriptDir "local.chrometunnel.host.json"
+$manifestPath = Join-Path $scriptDir "local.browsertunnel.chrome.host.json"
+$manifestTemplatePath = Join-Path $scriptDir "local.browsertunnel.chrome.host.template.json"
 $hostBatPath = Join-Path $scriptDir "host.bat"
 
-if (-not (Test-Path $manifestPath)) {
-    throw "Could not find $manifestPath. Run this script from inside the native-host folder."
+if (-not (Test-Path $manifestTemplatePath)) {
+    throw "Could not find the Chrome host manifest template: $manifestTemplatePath"
 }
 if (-not (Test-Path $hostBatPath)) {
     throw "Could not find $hostBatPath. Make sure host.bat exists next to this script."
@@ -48,7 +49,7 @@ Write-Host "Extension ID: $ExtensionId"
 
 # --- Step 1: rewrite the manifest with real values ---------------------------
 
-$manifestObj = Get-Content $manifestPath -Raw | ConvertFrom-Json
+$manifestObj = Get-Content $manifestTemplatePath -Raw | ConvertFrom-Json
 
 # host.bat needs backslashes in JSON escaped; Node/PowerShell handle this
 # automatically when we set a .NET string property and re-serialize.
@@ -66,7 +67,7 @@ Write-Host "  allowed_origins = $($manifestObj.allowed_origins)"
 
 # --- Step 2: register in the Windows registry --------------------------------
 
-$registryKeyPath = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\local.chrometunnel.host"
+$registryKeyPath = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.rashidi.browsertunnel"
 
 if (-not (Test-Path $registryKeyPath)) {
     New-Item -Path $registryKeyPath -Force | Out-Null

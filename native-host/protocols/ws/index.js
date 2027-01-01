@@ -92,7 +92,7 @@ function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets
       headers: stripHopByHopHeaders(req.headers),
     })
       .then((result) => {
-        if (settled || clientSocket.destroyed) {
+        if (settled || !socketWritable(clientSocket)) {
           if (result.id) relayWsControl({ id: result.id, wsClose: { code: 1000, reason: "Client disconnected during handshake" } }).catch(() => {});
           return;
         }
@@ -143,7 +143,7 @@ function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets
         const closeFromRemote = (code, reason) => {
           if (ws.closeSent) return;
           ws.closeSent = true;
-          if (!clientSocket.destroyed) {
+          if (socketWritable(clientSocket)) {
             clientSocket.end(
               encodeFrame({
                 opcode: OP_CLOSE,
@@ -180,7 +180,7 @@ function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets
             }
             if (frame.opcode === OP_PING) {
               // Reply with a pong carrying the same payload.
-              if (!clientSocket.destroyed) {
+              if (socketWritable(clientSocket)) {
                 clientSocket.write(
                   encodeFrame({ opcode: OP_PONG, payload: frame.payload })
                 );
@@ -282,7 +282,7 @@ function attach(server, { relayWsOpen, relayWsControl, relayWsMessage, wsTargets
 
 function handleExtensionWsMessage(targets, id, payload, isBinary) {
   const t = targets && targets.get(id);
-  if (!t || t.socket.destroyed) return;
+  if (!t || !socketWritable(t.socket)) return;
   const opcode = isBinary ? OP_BINARY : OP_TEXT;
   t.socket.write(encodeFrame({ opcode, payload }));
 }
@@ -292,7 +292,7 @@ function handleExtensionWsClose(targets, id, code, reason) {
   if (!t) return;
   if (!t.closeSent) {
     t.closeSent = true;
-    if (!t.socket.destroyed) {
+    if (socketWritable(t.socket)) {
       t.socket.end(
         encodeFrame({
           opcode: OP_CLOSE,
@@ -305,6 +305,10 @@ function handleExtensionWsClose(targets, id, code, reason) {
 }
 
 // --- helpers ----------------------------------------------------------------
+
+function socketWritable(socket) {
+  return !socket.destroyed && !socket.writableEnded && socket.writable !== false;
+}
 
 function buildTargetUrl(req) {
   try {
@@ -353,7 +357,7 @@ function parseClosePayload(payload) {
 }
 
 function sendHttpErrorAndClose(socket, status, message) {
-  if (socket.destroyed) return;
+  if (!socketWritable(socket)) return;
   const body = `${message}\n`;
   const headers = [
     `HTTP/1.1 ${status} ${statusText(status)}`,

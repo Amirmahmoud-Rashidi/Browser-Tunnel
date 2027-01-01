@@ -84,9 +84,10 @@ test('fixed WS local close clears timers even without an upstream close callback
 test('fixed browser WS close normalizes reserved codes and bounds UTF-8 reason', async () => {
   const e = await extension({ WebSocket: FakeWebSocket });
   await e.port.onMessage.emit({ id: 's', kind: 'ws-open', url: 'wss://example.test' });
+  await flush();
   const ws = FakeWebSocket.instances.at(-1);
   await e.port.onMessage.emit({ id: 's', wsClose: { code: 1001, reason: '🌍'.repeat(100) } });
-  ws.open();
+  await flush();
   assert.equal(ws.closed[0].code, 1000); assert.ok(Buffer.byteLength(ws.closed[0].reason) <= 123);
   assert.equal(e.get('wsSessions.size'), 0);
 });

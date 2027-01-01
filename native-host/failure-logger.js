@@ -11,7 +11,7 @@
 //   - an HTTP response WAS received, but with a 4xx or 5xx status
 //
 // Deliberately NOT filtered: every failure is logged, including ones
-// that are "expected" or not chrometunnel's fault (e.g. a request to an
+// that are "expected" or not Browser Tunnel's fault (e.g. a request to an
 // internal cloud metadata address, a 404 from a real server) — the
 // point of this log is a complete record, not a curated one.
 //

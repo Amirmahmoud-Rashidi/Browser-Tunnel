@@ -1,5 +1,6 @@
 const MIN_PORT = 1024;
 const MAX_PORT = 65535;
+const extensionApi = chrome;
 const $ = (id) => document.getElementById(id);
 const view = { state: null, busy: null, checked: null, language: "fa", advancedReady: false, localized: false, monitor: null };
 let toastTimer = null;
@@ -102,7 +103,7 @@ function renderMonitor() {
   }
 }
 
-const send = (message) => chrome.runtime.sendMessage(message);
+const send = (message) => extensionApi.runtime.sendMessage(message);
 
 function parsePort(text) {
   const value = Number(String(text).trim());

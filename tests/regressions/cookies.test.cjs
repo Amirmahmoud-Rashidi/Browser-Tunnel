@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { extension, FakeWebSocket, flush, plain } = require('../helpers/harness.cjs');
 const { serializeHeaders } = require('../../native-host/core/headers');
 
-const origin = 'chrome-extension://chrometunnel-test';
+const origin = 'chrome-extension://browsertunnel-test';
 const emptyResponse = () => ({ status: 200, statusText: 'OK', headers: new Map(), body: null });
 
 test('COOKIE-1 Set-Cookie from an extension fetch must reach the client as one value per cookie', async () => {
@@ -90,7 +90,7 @@ test('COOKIE-5 Cookie from the client must be set on the WebSocket handshake and
   assert.ok(e.sent.some(m => m.id === 'wscookie' && m.wsAccepted), 'handshake was not reported');
 });
 
-test('COOKIE-6 a client close during Cookie setup must close the WebSocket once it opens', async () => {
+test('COOKIE-6 a client close during Cookie setup must cancel the pending WebSocket', async () => {
   const sessionRules = new Map();
   const sockets = [];
   class ProbeWebSocket extends FakeWebSocket {
@@ -103,17 +103,14 @@ test('COOKIE-6 a client close during Cookie setup must close the WebSocket once 
   e.port.onMessage.emit({ id: 'early', kind: 'ws-open', url: 'wss://chat.test/early', headers: { cookie: 'sid=abc' } });
   await e.port.onMessage.emit({ id: 'early', wsClose: { code: 1000, reason: 'client gone' } });
   await flush();
-  const [socket] = sockets;
-  assert.ok(socket, 'WebSocket was not created');
-  socket.open();
-  await flush();
-  assert.equal(socket.closed.length, 1, 'close intent must be applied on open');
+  assert.equal(sockets.length, 0, 'cancelled handshake must not create a socket');
   assert.equal(sessionRules.size, 0);
 });
 
 test('COOKIE-7 Set-Cookie on the WebSocket handshake must reach the client in the 101 response', async () => {
   const e = await extension({ WebSocket: FakeWebSocket });
   await e.port.onMessage.emit({ id: 'wsset', kind: 'ws-open', url: 'wss://chat.test/cookie', headers: {} });
+  await flush();
   const socket = FakeWebSocket.instances.at(-1);
   await e.chrome.webRequest.onBeforeRequest.emit({ requestId: 'ws1', url: 'wss://chat.test/cookie', method: 'GET', initiator: origin, type: 'websocket' });
   await e.chrome.webRequest.onHeadersReceived.emit({ requestId: 'ws1', url: 'wss://chat.test/cookie', responseHeaders: [{ name: 'Set-Cookie', value: 'chat=1' }] });

@@ -7,13 +7,13 @@ const { spawn, spawnSync } = require("node:child_process");
 const sea = require("node:sea");
 const readline = require("node:readline/promises");
 
-const HOST_NAME = "local.chrometunnel.host";
+const HOST_NAME = "com.rashidi.browsertunnel";
 const REGISTRY_KEY = `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}`;
 const appDir = path.dirname(process.execPath);
-const setupPath = path.join(appDir, "ChromeTunnel-Setup.exe");
-const UNINSTALL_LAUNCHER = "ChromeTunnel-Uninstall.cmd";
+const setupPath = path.join(appDir, "BrowserTunnel-Chrome-Setup.exe");
+const UNINSTALL_LAUNCHER = "BrowserTunnel-Chrome-Uninstall.cmd";
 const hostDir = path.join(appDir, "native-host");
-const manifestPath = path.join(hostDir, `${HOST_NAME}.json`);
+const manifestPath = path.join(hostDir, "local.browsertunnel.chrome.host.json");
 const caDir = path.join(hostDir, "ca");
 const caPath = path.join(caDir, "ca-cert.pem");
 
@@ -54,14 +54,14 @@ function installPayload(root) {
 }
 
 function createUninstallLauncher(root) {
-  const launcher = '@echo off\r\nstart "" "%~dp0ChromeTunnel-Setup.exe" --uninstall\r\n';
+  const launcher = '@echo off\r\nstart "" "%~dp0BrowserTunnel-Chrome-Setup.exe" --uninstall\r\n';
   fs.writeFileSync(path.join(root, UNINSTALL_LAUNCHER), launcher, "ascii");
 }
 
 function registerHost(extensionId) {
   const manifest = {
     name: HOST_NAME,
-    description: "Chrome Tunnel native messaging host",
+    description: "Browser Tunnel native messaging host",
     path: setupPath,
     type: "stdio",
     allowed_origins: [`chrome-extension://${extensionId}/`],
@@ -115,8 +115,8 @@ foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
 
 function readCa(certificatePath) {
   const certificate = new X509Certificate(fs.readFileSync(certificatePath, "utf8"));
-  if (!certificate.ca || !certificate.subject.includes("chrometunnel Local CA")) {
-    throw new Error("The certificate does not look like the Chrome Tunnel local CA.");
+  if (!certificate.ca || !certificate.subject.includes("Browser Tunnel Local CA")) {
+    throw new Error("The certificate does not look like the Browser Tunnel local CA.");
   }
   return certificate;
 }
@@ -128,7 +128,7 @@ function certificateIsTrusted(thumbprint) {
 }
 
 function importCa(certificate) {
-  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "chrometunnel-cert-"));
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "browser-tunnel-cert-"));
   const derPath = path.join(temporary, "ca.cer");
   try {
     fs.writeFileSync(derPath, certificate.raw);
@@ -148,8 +148,8 @@ async function askYes(rl, question) {
 async function uninstall() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
-    console.log(`Uninstalling Chrome Tunnel from: ${appDir}`);
-    console.log("First remove the unpacked Chrome Tunnel extension from chrome://extensions.");
+    console.log(`Uninstalling Browser Tunnel from: ${appDir}`);
+    console.log("First remove the unpacked Browser Tunnel extension from chrome://extensions.");
     await rl.question("After the extension is removed, press Enter to continue uninstalling: ");
     const removeTrustedCa = await askYes(rl, "Remove this CA certificate from the current user's Windows trust store? [y/N]: ");
     let certificate;
@@ -174,17 +174,17 @@ async function uninstall() {
 async function selfTest() {
   if (!payloadKeys("payload/native-host/").includes("payload/native-host/host.js") ||
       !payloadKeys("extension/").includes("extension/manifest.json")) throw new Error("Missing release assets.");
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "chrometunnel-test-"));
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "browser-tunnel-test-"));
   let child;
   try {
     installPayload(sandbox);
     createUninstallLauncher(sandbox);
     const launcherPath = path.join(sandbox, UNINSTALL_LAUNCHER);
     if (fs.statSync(launcherPath).size > 1024 ||
-      !fs.readFileSync(launcherPath, "ascii").includes('"%~dp0ChromeTunnel-Setup.exe" --uninstall')) {
+      !fs.readFileSync(launcherPath, "ascii").includes('"%~dp0BrowserTunnel-Chrome-Setup.exe" --uninstall')) {
       throw new Error("Uninstaller launcher was not generated correctly.");
     }
-    const sandboxExe = path.join(sandbox, "ChromeTunnel-Setup.exe");
+    const sandboxExe = path.join(sandbox, "BrowserTunnel-Chrome-Setup.exe");
     fs.copyFileSync(process.execPath, sandboxExe);
     child = spawn(sandboxExe, ["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"], {
       env: { ...process.env, LOCALAPPDATA: sandbox, PROXY_PORT: "0" }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
@@ -230,7 +230,7 @@ async function selfTest() {
 
 async function install() {
   const extensionDir = path.join(appDir, "extension");
-  if (process.execPath.toLowerCase() !== setupPath.toLowerCase()) throw new Error("Keep the name ChromeTunnel-Setup.exe unchanged.");
+  if (process.execPath.toLowerCase() !== setupPath.toLowerCase()) throw new Error("Keep the name BrowserTunnel-Chrome-Setup.exe unchanged.");
   if (!fs.existsSync(path.join(extensionDir, "manifest.json"))) throw new Error("Keep the extension folder beside the installer.");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -243,7 +243,7 @@ async function install() {
     }
     const previousManifest = registeredManifest();
     if (previousManifest && path.resolve(previousManifest).toLowerCase() !== path.resolve(manifestPath).toLowerCase()) {
-      console.log(`Another Chrome Tunnel native host is registered at: ${previousManifest}`);
+      console.log(`Another Browser Tunnel native host is registered at: ${previousManifest}`);
       if (!(await askYes(rl, "Replace its registration with this installation? [y/N]: "))) return;
       console.log("The previous installation's files are not changed, but Chrome will use this host instead.");
     }
@@ -275,7 +275,7 @@ if (process.argv.some((argument) => /^chrome-extension:\/\/[a-p]{32}\/$/.test(ar
   const action = process.argv.includes("--self-test") ? selfTest :
     process.argv.includes("--uninstall") ? uninstall : install;
   action().catch(async (error) => {
-    console.error(`Chrome Tunnel error: ${error.message}`);
+    console.error(`Browser Tunnel error: ${error.message}`);
     process.exitCode = 1;
     if (process.stdin.isTTY) {
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });

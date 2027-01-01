@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Report an error or issue encountered with Chrome Tunnel.
+about: Report an error or issue encountered with Browser Tunnel.
 title: "[BUG]: "
 labels: bug
 assignees: ''

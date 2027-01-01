@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Tunnel",
+  "version": "2.5",
+  "description": "Routes HTTP-family traffic from local applications through Chrome's network stack and its configured proxy extensions.",
+  "permissions": ["nativeMessaging", "alarms", "storage", "declarativeNetRequest", "webRequest", "offscreen"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "ui/popup.html",
+    "default_title": "Browser Tunnel"
+  }
+}

@@ -64,12 +64,15 @@ test('BUG-06 fragmented WS text must arrive upstream as one complete message', a
 test('BUG-07 negotiated WS subprotocol must be returned in accepted headers', async () => {
   const e = await extension({ WebSocket: FakeWebSocket });
   await e.port.onMessage.emit({ id: 'ws', kind: 'ws-open', url: 'wss://example.test', headers: { 'sec-websocket-protocol': 'chat' } });
+  await flush();
   FakeWebSocket.instances.at(-1).open('chat');
+  await flush();
   assert.equal(e.sent.find(m => m.wsAccepted).headers['sec-websocket-protocol'], 'chat');
 });
 test('BUG-08 client ping must not be injected into upstream application data', async () => {
   const e = await extension({ WebSocket: FakeWebSocket });
   await e.port.onMessage.emit({ id: 'ws', kind: 'ws-open', url: 'wss://example.test' });
+  await flush();
   const ws = FakeWebSocket.instances.at(-1); ws.open();
   await e.port.onMessage.emit({ id: 'ws', wsSend: { payload: 'cGluZw==', kind: 'ping', isBinary: true } });
   assert.equal(ws.sent.length, 0, 'browser WebSocket.send creates application data, not a control ping');
@@ -77,13 +80,14 @@ test('BUG-08 client ping must not be injected into upstream application data', a
 test('BUG-09 client disconnect code 1006 must close browser WS with an API-legal code', async () => {
   const e = await extension({ WebSocket: FakeWebSocket });
   await e.port.onMessage.emit({ id: 'ws', kind: 'ws-open', url: 'wss://example.test' });
+  await flush();
   const ws = FakeWebSocket.instances.at(-1); ws.open();
   await e.port.onMessage.emit({ id: 'ws', wsClose: { code: 1006, reason: 'Client disconnected' } });
   assert.equal(ws.closed.length, 1, 'upstream socket remains open after close() rejects 1006');
 });
 test('BUG-10 stale session connected flag must not permanently suppress reconnection', async () => {
   const e = await extension({ storedConnected: true });
-  await e.chrome.alarms.onAlarm.emit({ name: 'chrometunnel-keep-alive' }); await flush();
+  await e.chrome.alarms.onAlarm.emit({ name: 'browsertunnel-keep-alive' }); await flush();
   assert.equal(e.connects, 1, 'no live port exists in this new worker');
 });
 test('BUG-11 HTTPS CONNECT must preserve the target nondefault port', async t => {

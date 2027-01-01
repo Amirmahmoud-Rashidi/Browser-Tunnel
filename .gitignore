@@ -1,5 +1,6 @@
 node_modules/
 native-host/ca/
-native-host/local.chrometunnel.host.json
+native-host/local.*.host.json
 handoff/
 packaging/release/
+description.md

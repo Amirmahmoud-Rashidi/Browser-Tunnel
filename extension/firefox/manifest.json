@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Tunnel",
+  "version": "2.5",
+  "description": "Routes HTTP/HTTPS traffic from local applications through Firefox's network stack, subject to Firefox proxy-extension compatibility.",
+  "permissions": ["nativeMessaging", "alarms", "storage", "declarativeNetRequest", "webRequest", "webRequestBlocking"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_popup": "ui/popup.html",
+    "default_title": "Browser Tunnel"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser-tunnel@rashidi.amirmahmoud",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["authenticationInfo", "websiteContent"]
+      }
+    }
+  }
+}

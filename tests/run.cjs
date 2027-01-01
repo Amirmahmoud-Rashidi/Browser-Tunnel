@@ -13,11 +13,11 @@ const groups = mode === 'core' ? ['unit', 'integration'] :
 const files = groups.flatMap(group => readdirSync(path.join(__dirname, group))
   .filter(file => file.endsWith('.test.cjs')).sort()
   .map(file => path.join(__dirname, group, file)));
-const logDir = mkdtempSync(path.join(os.tmpdir(), 'chrometunnel-logs-'));
+const logDir = mkdtempSync(path.join(os.tmpdir(), 'browsertunnel-logs-'));
 const child = spawn(process.execPath, [
   '--test', '--test-concurrency=2', '--test-timeout=20000', '--test-reporter=tap',
   ...(mode === 'coverage' ? ['--experimental-test-coverage'] : []), ...files,
-], { stdio: 'inherit', cwd: path.join(__dirname, '..'), env: { ...process.env, CHROMETUNNEL_LOG_DIR: logDir } });
+], { stdio: 'inherit', cwd: path.join(__dirname, '..'), env: { ...process.env, BROWSER_TUNNEL_LOG_DIR: logDir } });
 child.on('error', error => { console.error(error); process.exitCode = 1; });
 // Let stdout drain naturally; an explicit exit can truncate redirected TAP.
 child.on('close', code => {

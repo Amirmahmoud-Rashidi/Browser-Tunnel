@@ -61,8 +61,8 @@ function loadOrCreateCA() {
   cert.validity.notAfter.setFullYear(cert.validity.notBefore.getFullYear() + 10);
 
   const attrs = [
-    { name: "commonName", value: "chrometunnel Local CA" },
-    { name: "organizationName", value: "chrometunnel (local only)" },
+    { name: "commonName", value: "Browser Tunnel Local CA" },
+    { name: "organizationName", value: "Browser Tunnel (local only)" },
   ];
   cert.setSubject(attrs);
   cert.setIssuer(attrs); // self-signed: issuer == subject

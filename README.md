@@ -1,18 +1,19 @@
-# Chrome Tunnel
+# Browser Tunnel
 
-Chrome Tunnel routes HTTP, HTTPS, and WebSocket traffic from command-line
-tools and other applications through Chrome's network stack. This lets
-requests use the proxy/VPN extension configured in Chrome without setting up
-a system-wide VPN or a separate upstream proxy.
+Browser Tunnel routes supported HTTP, HTTPS, and WebSocket traffic from
+command-line tools and other applications through the network stack of Chrome
+or Firefox. Browser-routed requests can use the proxy/VPN extension configured
+in that browser without setting up a system-wide VPN or a separate upstream
+proxy.
 
 It provides an HTTP proxy, a SOCKS5 endpoint, and a PAC (Proxy Auto-Config)
 script on the **same local port** (`127.0.0.1:8765` by default).
 
 ## How it works
 
-Chrome extensions cannot access the operating system's network stack. Chrome
-Tunnel bridges local applications to Chrome using a Manifest V3 extension and
-a Node.js native messaging host:
+Browser extensions cannot open a local proxy socket. Browser Tunnel bridges
+local applications to the selected browser using a browser-specific Manifest
+V3 extension and a shared Node.js native messaging host:
 
 ```text
 Local app (curl, git, npm, pip, VS Code, ...)
@@ -21,20 +22,20 @@ Local app (curl, git, npm, pip, VS Code, ...)
 Native host
   - sniffs each connection and dispatches HTTP or SOCKS5
   - handles HTTP, HTTPS/TLS, WebSocket, and PAC
-  - relays requests to the extension over native messaging
+  - relays requests to the selected extension over native messaging
         |
         v
-Chrome extension service worker
-  - uses Chrome fetch() / WebSocket APIs
-  - traffic follows Chrome's network configuration and proxy extensions
+Chrome or Firefox extension
+  - uses that browser's fetch() / WebSocket APIs
+  - traffic follows that browser's network configuration and proxy extensions
         |
         v
 Native host returns the response to the local app
 ```
 
 The native host is split into a connection dispatcher, shared relay and
-utilities, and protocol handlers under `native-host/protocols/`. The extension
-handles upstream requests; the Node.js host handles local client connections,
+utilities, and protocol handlers under `native-host/protocols/`. The selected
+browser extension handles upstream requests; the Node.js host handles local client connections,
 TLS termination, protocol framing, and response relaying.
 
 ## Supported modes
@@ -47,7 +48,7 @@ TLS termination, protocol framing, and response relaying.
 
 The dispatcher identifies SOCKS5 connections from their initial bytes and
 routes other connections to the HTTP handlers. PAC requests are served locally
-and do not go through the Chrome extension. The generated PAC script bypasses
+and do not go through a browser extension. The generated PAC script bypasses
 localhost and private IPv4 addresses, then tries SOCKS5, SOCKS, HTTP proxy, and
 finally `DIRECT`. **Because `DIRECT` is a fallback, PAC mode can connect
 directly if the proxy options fail. So be aware if you use this tool for sensitive tasks which needs VPN.  
@@ -64,32 +65,32 @@ The popup supports Persian, English, Spanish, French, German and Simplified
 Chinese. Language selection changes only the extension interface, not logs or
 program output. The language can also be changed while the host is disconnected.
 
-Open **Advanced** to configure timeouts and concurrent Chrome fetch starts.
+Open **Advanced** to configure timeouts and concurrent browser fetch starts.
 Each setting has a hoverable and keyboard-accessible help button. The default
 preset restores the original values; the shorter and longer presets halve or
 double each value within the permitted range. Individual values can also be
 entered in seconds. Save applies them to new operations; existing requests
 retain their original deadlines. Timeouts range from 0.1 to 3600 seconds,
-except the Chrome keep-alive alarm, whose minimum is 30 seconds. The host must
+except the browser keep-alive alarm, whose minimum is 30 seconds. The host must
 be connected to save advanced settings.
 
-The concurrency limit is 1–64 and defaults to 6. It limits Chrome fetch starts
+The concurrency limit is 1–64 and defaults to 6. It limits browser fetch starts
 until response headers arrive; streaming response bodies do not occupy a slot.
 Direct requests and WebSockets are not limited by this setting. The original
 limit of six is an application-wide limit in the extension, not a universal
-Chrome fetch limit. Chrome and upstream servers may impose their own
+browser fetch limit. Each browser and upstream server may impose its own
 per-origin, protocol, connection or rate limits.
 
 The configurable operational timers cover the queue, normal and streaming
 response phases, direct requests, relay fallback and delivery grace, WebSocket
 handshake and inactivity, client backpressure, cookie capture, host control
 replies, reconnection, listener retries, protocol detection, HTTPS keep-alive
-and the Chrome connection-check alarm. Preserving the default preset retains
+and the browser connection-check alarm. Preserving the default preset retains
 the previous timeouts, including 45 seconds for normal request phases and
 180/180/90 seconds for streaming headers/first chunk/inactivity.
 
 **Monitoring** displays sent and received bytes and queued/active HTTP
-requests for both Chrome and direct routes. Bytes are measured at the local
+requests for both browser-routed and direct routes. Bytes are measured at the local
 client sockets, so they include protocol and local TLS overhead, not just
 application payload; they also include local WebSocket and PAC traffic.
 Counters are in memory and reset when the host restarts. The request list
@@ -101,9 +102,37 @@ in the byte totals but not the request list.
 
 - Windows (the native-host registration script and registry setup are
   Windows-specific)
-- Google Chrome
+- Google Chrome or Firefox 140+
 - Node.js and npm for manual setup or development; the automatic release bundles its runtime
-- A Chrome proxy/VPN extension configured if you want requests to use one
+- A proxy/VPN extension in the selected browser, if you want requests to use one
+
+## Firefox
+
+Firefox has its own extension, Windows native-host registration script, and
+packaging path. Its add-on ID is `browser-tunnel@rashidi.amirmahmoud`, and its
+manifest declares required data categories for Firefox's built-in consent
+prompt. The XPI is unsigned until Mozilla signs it. Browser-level testing and
+installer coverage remain limited; see the [Firefox guide](docs/wiki/Firefox.md).
+
+## Breaking change for previous installations
+
+The Browser Tunnel release uses a new product name and native-messaging host
+ID. Remove any previous Chrome Tunnel extension and native-host installation
+before installing this release; do not treat it as an in-place upgrade. Use
+the old release's uninstaller to remove its registration and, if no longer
+needed elsewhere, its local CA. Older manual registrations use the host name
+`local.chrometunnel.host` under the Chrome or Mozilla NativeMessagingHosts
+registry key. If the old manual installation has no uninstaller, remove its
+matching registration:
+
+```powershell
+Remove-Item "HKCU:\Software\Google\Chrome\NativeMessagingHosts\local.chrometunnel.host" -Recurse -ErrorAction SilentlyContinue
+Remove-Item "HKCU:\Software\Mozilla\NativeMessagingHosts\local.chrometunnel.host" -Recurse -ErrorAction SilentlyContinue
+```
+
+Then install the Browser Tunnel
+extension and matching native host for the browser you use.
+
 # Setup (Automatic Installer)
 
 This installation path is separate from the manual setup below. It leaves the
@@ -113,9 +142,9 @@ release includes a self-contained Node.js runtime; users do not need Node.js.
 ## Install
 
 1. Put the complete release folder in a location writable by your Windows user.
-  Keep the folder there while using Chrome Tunnel; the extension, host, and CA
+  Keep the folder there while using Browser Tunnel; the extension, host, and CA
   use paths beside the setup executable.
-2. Run `ChromeTunnel-Setup.exe`. In `chrome://extensions`, enable Developer
+2. Run `BrowserTunnel-Chrome-Setup.exe`. In `chrome://extensions`, enable Developer
   mode and choose **Load unpacked** for the adjacent `extension/` folder. Chrome
   does not allow this unpacked extension to be installed silently.
 3. Enter the 32-character extension ID shown by Chrome in the installer.
@@ -129,7 +158,8 @@ CA at `native-host/ca/` beside the setup. The installer verifies the CA and asks
 before importing its certificate into the current user's Trusted Root store.
 The CA private key is not imported.
 
-After the host is registered, setup creates `ChromeTunnel-Uninstall.cmd` beside it.
+After the host is registered, setup creates
+`BrowserTunnel-Chrome-Uninstall.cmd` beside it.
 To uninstall, first remove the unpacked extension from `chrome://extensions`,
 then double-click the script and confirm the extension has been removed. It
 launches the existing setup EXE, which must remain in the folder. The uninstaller
@@ -137,7 +167,7 @@ then unregisters this installation and stops only its own host process. It asks
 whether to remove this CA certificate from the current user's trust store; it
 does not stop Chrome or unrelated Node.js processes. It does not delete files, CA files/private key, or logs. After the uninstaller closes,
 manually delete the release folder if desired. Logs remain at
-`%LOCALAPPDATA%\chrometunnel\logs`.
+`%LOCALAPPDATA%\BrowserTunnel\logs`.
 
 ## Update
 
@@ -164,7 +194,7 @@ existing CA files and PowerShell registration script.
 ## 1. Load the Chrome extension
 
 1. Open `chrome://extensions` and enable **Developer mode**.
-2. Choose **Load unpacked** and select this repository's `extension/` folder.
+2. Choose **Load unpacked** and select this repository's `extension/chrome/` folder.
 3. Copy the extension ID shown on the extension card.
 
 ## 2. Install and register the native host
@@ -179,12 +209,13 @@ Then register the native messaging host with the extension ID from step 1:
 
 ```powershell
 cd native-host
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -ExtensionId "<your-extension-id>"
+powershell -ExecutionPolicy Bypass -File .\install-chrome.ps1 -ExtensionId "<your-extension-id>"
 ```
 
 The installer fills in the native messaging manifest and registers it under
 the current user's Chrome registry key. Fully restart Chrome so it discovers
-the native host and starts it.
+the native host and starts it. The script creates or refreshes
+`local.browsertunnel.chrome.host.json` from its checked-in template.
 
 If PowerShell blocks the installer, you can allow locally-created scripts for
 your current user:
@@ -203,8 +234,9 @@ click **Certificates** → **All Tasks** → **Import**).
 Clients must trust this CA to complete HTTPS connections through the proxy.
 Configure the individual tools below to use the CA where needed. Installing a
 root CA means applications using that trust store will trust certificates
-signed by it; Chrome Tunnel uses it for certificates on proxied HTTPS
-connections, which the native host decrypts before relaying through Chrome.
+signed by it; Browser Tunnel uses it for certificates on proxied HTTPS
+connections, which the native host decrypts before relaying through the
+selected browser.
 Keep `native-host/ca/ca-key.pem` private. Removing the project does not remove
 the certificate from the Windows trust store; see [Uninstall](#uninstall).
 
@@ -216,21 +248,21 @@ The proxy listens only on the loopback interface. Examples for PowerShell:
 # npm
 npm config set proxy http://127.0.0.1:8765
 npm config set https-proxy http://127.0.0.1:8765
-npm config set cafile "C:\path\to\Chrome-Tunnel\native-host\ca\ca-cert.pem"
+npm config set cafile "C:\path\to\Browser-Tunnel\native-host\ca\ca-cert.pem"
 
 # git
 git config --global http.proxy http://127.0.0.1:8765
 git config --global https.proxy http://127.0.0.1:8765
-git config --global http.sslCAInfo "C:\path\to\Chrome-Tunnel\native-host\ca\ca-cert.pem"
+git config --global http.sslCAInfo "C:\path\to\Browser-Tunnel\native-host\ca\ca-cert.pem"
 
 # pip (current PowerShell session)
 $env:HTTP_PROXY = "http://127.0.0.1:8765"
 $env:HTTPS_PROXY = "http://127.0.0.1:8765"
-$env:REQUESTS_CA_BUNDLE = "C:\path\to\Chrome-Tunnel\native-host\ca\ca-cert.pem"
+$env:REQUESTS_CA_BUNDLE = "C:\path\to\Browser-Tunnel\native-host\ca\ca-cert.pem"
 
 # curl using SOCKS5, proxy-side DNS, and the local CA for HTTPS
 curl --socks5-hostname 127.0.0.1:8765 `
-  --cacert "C:\path\to\Chrome-Tunnel\native-host\ca\ca-cert.pem" `
+  --cacert "C:\path\to\Browser-Tunnel\native-host\ca\ca-cert.pem" `
   https://example.com
 ```
 
@@ -261,21 +293,29 @@ should only be used if you understand that trade-off.
   arbitrary TCP or UDP traffic work. SSH-based Git remotes, games, and VoIP
   are not supported.
 - HTTPS requires trusting the local CA in each client that does not use the
-  Windows user trust store. Chrome Tunnel decrypts HTTPS locally to relay
-  requests through Chrome.
-- Chrome must remain open with the extension enabled. The native host is
-  launched by Chrome through native messaging.
-- Requests take additional hops (client → native host → extension → Chrome
+  Windows user trust store. Browser Tunnel decrypts HTTPS locally to relay
+  requests through the selected browser.
+- The selected browser must remain open with the extension enabled. It launches
+  the native host through native messaging.
+- Requests take additional hops (client → native host → extension → browser
   network stack), adding latency compared with a direct proxy.
+- Browser-routed WebSocket handshakes forward client headers, including
+  Authorization, Cookie, and Origin, using temporary URL-scoped rules.
+  Browser-managed handshake headers are generated by the browser. Chrome uses
+  an offscreen document because its service worker does not apply those rules
+  to WebSocket handshakes; reload the extension after updating its permissions.
+- Browsers do not expose the upstream HTTP status through the WebSocket API
+  when a handshake fails. A browser-route 502 does not prove that the upstream
+  returned HTTP 502 (or any particular status).
 - Applications and VS Code extensions that bypass their configured proxy
-  will not be routed through Chrome Tunnel.
+  will not be routed through Browser Tunnel.
 - PAC mode includes a `DIRECT` fallback; it is not a fail-closed routing
   policy.
 
 ## Troubleshooting
 
 Open the extension popup and use the log buttons, or open the folder
-`%LOCALAPPDATA%\chrometunnel\logs` directly. The native host writes failed
+`%LOCALAPPDATA%\BrowserTunnel\logs` directly. The native host writes failed
 requests to `requests-failed.log` in that folder. The log includes failed HTTP
 statuses as well as relay, TLS, and extension errors; successful requests are
 not logged. Startup and dispatcher errors are written to `host-error.log`.
@@ -289,8 +329,9 @@ information before sharing logs.
 - **Port:** choose a port from 1024 to 65535. The popup lists ports already in
   use and checks the port before saving; a busy port is refused. After changing
   the port, update the proxy address in browsers and in npm, git, and pip.
-- **Route through Chrome:** requests use the extension and Chrome's network
-  stack, including Chrome proxy or VPN extensions.
+- **Route through Chrome:** in the Chrome extension, requests use Chrome's
+  network stack and its proxy or VPN extensions. Firefox's matching setting
+  uses Firefox's network stack and its extensions.
 - **Direct from Windows:** the native host connects to the target itself. Chrome
   proxy extensions and Chrome's cookie jar are bypassed; the client's own Cookie
   headers are passed through. Redirects are returned to the client unchanged.
@@ -322,7 +363,8 @@ with Node.js 22 and 24.
 
 ```text
 extension/
-  background.js              Chrome MV3 service worker and upstream relay
+  chrome/                    Chrome extension
+  firefox/                   Firefox extension
 native-host/
   host.js                    Native messaging host startup
   core/                      Connection dispatch, relay, CORS, headers, sniffing
@@ -334,6 +376,9 @@ native-host/
     pac/                     PAC and WPAD script generation
   chunking.js                Chunked native-messaging support
   failure-logger.js          Failed-request logging
+packaging/
+  chrome/                    Chrome installer and build
+  firefox/                   Firefox installer and build
 tests/
   unit/                      Focused protocol and utility tests
   integration/               Local proxy and protocol integration tests
@@ -342,14 +387,15 @@ tests/
 
 # Uninstall
 
-1. Remove Chrome Tunnel from `chrome://extensions`.
+1. Remove Browser Tunnel from `chrome://extensions` or `about:addons`.
 2. Remove the native messaging registration:
 
    ```powershell
-   Remove-Item "HKCU:\Software\Google\Chrome\NativeMessagingHosts\local.chrometunnel.host" -Recurse
+   Remove-Item "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.rashidi.browsertunnel" -Recurse -ErrorAction SilentlyContinue
+   Remove-Item "HKCU:\Software\Mozilla\NativeMessagingHosts\com.rashidi.browsertunnel" -Recurse -ErrorAction SilentlyContinue
    ```
 
-3. In `certmgr.msc`, delete **chrometunnel Local CA** from the Current User
+3. In `certmgr.msc`, delete **Browser Tunnel Local CA** from the Current User
    **Trusted Root Certification Authorities** store.
 4. Remove the proxy and CA settings you added to npm, Git, pip, VS Code, or
    other clients. For the examples above:

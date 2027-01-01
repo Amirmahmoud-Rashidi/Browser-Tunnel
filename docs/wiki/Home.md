@@ -1,7 +1,7 @@
-# Chrome Tunnel Wiki
+# Browser Tunnel Wiki
 
-Chrome Tunnel routes HTTP, HTTPS, and WebSocket traffic from local applications
-through Chrome's network stack. This guide is for people exploring the code,
+Browser Tunnel routes supported HTTP, HTTPS, and WebSocket traffic from local
+applications through Chrome or Firefox. This guide is for people exploring the code,
 developing changes, or maintaining a fork.
 
 ## Pages

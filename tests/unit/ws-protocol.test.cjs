@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
 const { load, FakeSocket, flush } = require('../helpers/harness.cjs');
 const frames = require('../../native-host/protocols/ws/ws-frames');
 const logger = { logFailedRequest() {} };
@@ -25,6 +26,17 @@ test('WS messages for missing or destroyed downstream sockets are ignored', () =
   ws.handleExtensionWsMessage(targets, 's', Buffer.from('x'), false);
   ws.handleExtensionWsMessage(targets, 'missing', Buffer.from('x'), false);
   assert.equal(socket.writes.length, 0);
+});
+test('WS late messages and close do not write to an ended downstream socket', async () => {
+  const ws = protocol(), socket = new PassThrough(), errors = [];
+  socket.on('error', err => errors.push(err));
+  socket.end();
+  const targets = new Map([['s', { socket }]]);
+  ws.handleExtensionWsMessage(targets, 's', Buffer.from('late'), false);
+  ws.handleExtensionWsClose(targets, 's', 1000, 'done');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, []);
+  assert.equal(targets.size, 0);
 });
 test('WS upstream handshake error sends a complete 502 response', async () => {
   const ws = protocol(), server = new EventEmitter(), socket = new FakeSocket();

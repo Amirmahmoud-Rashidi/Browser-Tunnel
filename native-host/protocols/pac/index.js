@@ -26,7 +26,7 @@ function generatePacScript(proxyHost = "127.0.0.1", proxyPort = 8765) {
         return "DIRECT";
     }
 
-    // 3. Multi-protocol fallback route to Chrome-Tunnel
+    // 3. Multi-protocol fallback route to Browser Tunnel
     return "SOCKS5 ${proxyHost}:${proxyPort}; SOCKS ${proxyHost}:${proxyPort}; PROXY ${proxyHost}:${proxyPort}; DIRECT";
 }
 `;

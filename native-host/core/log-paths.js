@@ -4,9 +4,9 @@ const os = require("os");
 const path = require("path");
 
 function getLogDir(env = process.env) {
-  if (env.CHROMETUNNEL_LOG_DIR) return env.CHROMETUNNEL_LOG_DIR;
+  if (env.BROWSER_TUNNEL_LOG_DIR) return env.BROWSER_TUNNEL_LOG_DIR;
   const base = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-  return path.join(base, "chrometunnel", "logs");
+  return path.join(base, "BrowserTunnel", "logs");
 }
 
 const LOG_DIR = getLogDir();

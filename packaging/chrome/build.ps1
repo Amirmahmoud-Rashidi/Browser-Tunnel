@@ -1,23 +1,23 @@
 param(
-    [string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) "release\ChromeTunnel-AutoInstall")
+    [string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) "release\BrowserTunnel-Chrome")
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $installerSource = Join-Path $PSScriptRoot "installer.cjs"
 $nativeHostRoot = Join-Path $repoRoot "native-host"
-$extensionRoot = Join-Path $repoRoot "extension"
+$extensionRoot = Join-Path $repoRoot "extension\chrome"
 $nodePath = (Get-Command node -ErrorAction Stop).Source
 $outputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
-$temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("chrometunnel-sea-" + [guid]::NewGuid().ToString("N"))
+$temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("browser-tunnel-chrome-sea-" + [guid]::NewGuid().ToString("N"))
 $configPath = Join-Path $temporaryDirectory "sea-config.json"
-$seaOutput = Join-Path $outputDirectory "ChromeTunnel-Setup.exe"
+$seaOutput = Join-Path $outputDirectory "BrowserTunnel-Chrome-Setup.exe"
 
 if (-not (Test-Path (Join-Path $nativeHostRoot "node_modules\node-forge"))) {
     throw "node-forge is missing. Install the native-host dependency before building the installer."
 }
 
-foreach ($artifact in @("ChromeTunnel-Uninstall.exe", "ChromeTunnel-Uninstall.cmd")) {
+foreach ($artifact in @("BrowserTunnel-Chrome-Uninstall.cmd")) {
     if (Test-Path -LiteralPath (Join-Path $outputDirectory $artifact)) {
         throw "The output folder contains $artifact from an older or installed release. Choose a clean output folder."
     }
@@ -32,7 +32,7 @@ try {
         Where-Object {
             $_.FullName -notmatch '[\\/]ca[\\/]' -and
             $_.Name -notlike '*.log' -and
-            $_.Name -ne 'local.chrometunnel.host.json'
+            $_.Name -notlike 'local.*.host*.json'
         } |
         ForEach-Object {
             $relative = $_.FullName.Substring($nativeHostRoot.Length + 1).Replace('\', '/')

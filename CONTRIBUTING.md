@@ -1,13 +1,13 @@
-# Contributing to Chrome Tunnel
+# Contributing to Browser Tunnel
 
-Thank you for helping improve Chrome Tunnel. Contributions are made through
+Thank you for helping improve Browser Tunnel. Contributions are made through
 forks and pull requests; direct write access to the main repository is not
 provided.
 
 ## Report a bug
 
 Use the [bug report form](.github/ISSUE_TEMPLATE/bug-report.md) for functional
-issues. Chrome Tunnel supports HTTP, HTTPS, and WebSocket application traffic;
+issues. Browser Tunnel supports HTTP, HTTPS, and WebSocket application traffic;
 SOCKS5 is a connection method for those protocols, not arbitrary TCP or UDP.
 Include concise reproduction steps, expected and actual behavior, your OS and
 Node.js version, and the relevant test or error output.

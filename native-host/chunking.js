@@ -1,6 +1,6 @@
 // Native host -> Chrome is limited to 1 MiB per serialized UTF-8 message.
 // Chrome -> host permits 64 MiB; both ends use the conservative chunk budget.
-// Keep the wire helpers in sync with extension/background.js.
+// Keep the wire helpers in sync with both browser extension backgrounds.
 const CHUNK_THRESHOLD_BYTES = 800 * 1024;
 const CHUNK_SIZE_BYTES = 700 * 1024;
 const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;

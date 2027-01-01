@@ -54,18 +54,35 @@ function load(relative, { mocks = {}, globals = {}, dirname } = {}) {
   return module.exports;
 }
 function event() {
-  const listeners = [];
-  return { addListener(fn) { listeners.push(fn); },
+  const listeners = [], registrations = [];
+  return { registrations, addListener(fn, ...args) { listeners.push(fn); registrations.push({ fn, args }); },
     emit(...args) { return Promise.all(listeners.map(fn => fn(...args))); } };
 }
-async function extension({ fetch, WebSocket, storedConnected = false, sessionRules = new Map(), nativeAvailable = { value: true } } = {}) {
-  const time = clock(), sent = [], storage = { chrometunnel_connected: storedConnected }, localStore = {};
+async function extension({ fetch, WebSocket, firefox = false, bothGlobals = false, storedConnected = false, sessionRules = new Map(), nativeAvailable = { value: true } } = {}) {
+  const time = clock(), sent = [], storage = { browsertunnel_connected: storedConnected }, localStore = {};
   const port = { postMessage: msg => sent.push(plain(msg)), onMessage: event(), onDisconnect: event() };
-  let connects = 0;
+  let connects = 0, offscreenLoaded = false, context;
+  const onConnect = event();
   const chrome = {
     alarms: { create() {}, onAlarm: event() },
-    webRequest: { onBeforeRequest: event(), onHeadersReceived: event() },
-    runtime: { id: 'chrometunnel-test', onStartup: event(), onInstalled: event(), onMessage: event(),
+    webRequest: { onBeforeRequest: event(), onBeforeSendHeaders: event(), onHeadersReceived: event() },
+    runtime: { id: firefox ? 'browser-tunnel@rashidi.amirmahmoud' : 'browsertunnel-test',
+      getURL: (suffix = '') => (firefox ? 'moz-extension://test-extension-uuid/' : 'chrome-extension://browsertunnel-test/') + suffix,
+      onStartup: event(), onInstalled: event(), onMessage: event(), onConnect,
+      async getContexts() { return offscreenLoaded ? [{}] : []; },
+      connect({ name }) {
+        const a = { name, onMessage: event(), onDisconnect: event() };
+        const b = { name, onMessage: event(), onDisconnect: event() };
+        let closed = false;
+        a.postMessage = message => b.onMessage.emit(message);
+        b.postMessage = message => queueMicrotask(() => { if (!closed) a.onMessage.emit(message); });
+        a.disconnect = b.disconnect = () => {
+          if (closed) return;
+          closed = true; a.onDisconnect.emit(); b.onDisconnect.emit();
+        };
+        onConnect.emit(b);
+        return a;
+      },
       connectNative() {
         connects++;
         if (!nativeAvailable.value) throw new Error('Specified native messaging host not found.');
@@ -79,6 +96,15 @@ async function extension({ fetch, WebSocket, storedConnected = false, sessionRul
         for (const rule of addRules) sessionRules.set(rule.id, rule);
       },
     },
+    offscreen: {
+      async createDocument() {
+        const filename = path.join(root, 'extension', 'chrome', 'ws-offscreen.js');
+        const globals = { chrome: { runtime: { onConnect } }, Blob, Uint8Array, btoa, atob, console: quiet };
+        Object.defineProperty(globals, 'WebSocket', { get: () => context.WebSocket });
+        vm.runInNewContext(fs.readFileSync(filename, 'utf8'), globals, { filename });
+        offscreenLoaded = true;
+      },
+    },
     storage: { session: {
       async get() { return { ...storage }; },
       async set(value) { Object.assign(storage, value); },
@@ -90,12 +116,14 @@ async function extension({ fetch, WebSocket, storedConnected = false, sessionRul
       async set(value) { Object.assign(localStore, value); },
     } },
   };
-  const context = vm.createContext({
-    chrome, console: quiet, URL, TextDecoder, TextEncoder, Uint8Array, ArrayBuffer, Blob,
+  context = vm.createContext({
+    ...(firefox ? { browser: chrome, ...(bothGlobals ? { chrome: {} } : {}) } :
+      { chrome, ...(bothGlobals ? { browser: {} } : {}) }),
+    console: quiet, URL, TextDecoder, TextEncoder, Uint8Array, ArrayBuffer, Blob,
     AbortController, btoa, atob, setTimeout: time.setTimeout, clearTimeout: time.clearTimeout,
     Date: time.Date, fetch: fetch || (async () => { throw new Error('Unexpected fetch'); }), WebSocket,
   });
-  const filename = path.join(root, 'extension/background.js');
+  const filename = path.join(root, 'extension', firefox ? 'firefox' : 'chrome', 'background.js');
   vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
   await flush();
   return { context, time, sent, port, chrome, storage, local: localStore, nativeAvailable,
@@ -106,6 +134,8 @@ async function extension({ fetch, WebSocket, storedConnected = false, sessionRul
 class FakeWebSocket {
   static OPEN = 1;
   static CONNECTING = 0;
+  static CLOSING = 2;
+  static CLOSED = 3;
   static instances = [];
   constructor(url, protocols) {
     this.url = url; this.protocols = protocols; this.protocol = '';

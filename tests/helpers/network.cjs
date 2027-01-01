@@ -10,7 +10,7 @@ const { sendChunked, createChunkReassembler } = require('../../native-host/chunk
 let certificates;
 function tlsFixture() {
   if (certificates) return certificates;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrometunnel-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browsertunnel-test-'));
   test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   certificates = load('native-host/protocols/https/tls-mitm.js', {
     dirname: path.join(dir, 'protocols', 'https'),

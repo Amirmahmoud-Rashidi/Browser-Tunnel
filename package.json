@@ -1,7 +1,7 @@
 {
-  "name": "chrometunnel",
-  "version": "2.4",
-  "description": "Routes HTTP/HTTPS/WebSocket traffic from CLI tools through Chrome network stack",
+  "name": "browser-tunnel",
+  "version": "2.5",
+  "description": "Routes supported HTTP-family traffic from local applications through Chrome or Firefox.",
   "private": true,
   "scripts": {
     "test": "node tests/run.cjs all",
@@ -12,7 +12,9 @@
   },
   "keywords": [
     "proxy",
+    "browser",
     "chrome",
+    "firefox",
     "native-messaging",
     "tunnel"
   ],

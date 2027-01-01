@@ -83,7 +83,7 @@ test('fixed WSS supports verified TLS, subprotocol, fragmented text, binary, pin
   client.write(frames.encodeFrame({ opcode: frames.OP_CONTINUATION, payload: text.subarray(3), mask: true }));
   assert.equal(await sent.promise, text.toString()); assert.equal(upstream.sent.length, 1);
   const binaryRead = readUntil(client, b => b.length >= 4);
-  upstream.onmessage({ data: new Uint8Array([0, 255]).buffer });
+  upstream.onmessage({ data: new Blob([new Uint8Array([0, 255])]) });
   const binary = frames.createFrameParser().push(await binaryRead)[0];
   assert.equal(binary.opcode, frames.OP_BINARY); assert.deepEqual(binary.payload, Buffer.from([0, 255]));
   const pongRead = readUntil(client, b => b.length >= 4);

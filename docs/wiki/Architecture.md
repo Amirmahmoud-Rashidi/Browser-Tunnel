@@ -1,9 +1,9 @@
 # Architecture
 
-Chrome Tunnel has two cooperating pieces: a Node.js native-messaging host
-accepts local proxy connections, and a Manifest V3 extension uses Chrome's
-network stack to make upstream requests. The extension does not open the
-client-facing proxy socket; the native host does not make the upstream
+Browser Tunnel has two cooperating pieces: a Node.js native-messaging host
+accepts local proxy connections, and a browser-specific Manifest V3 extension
+uses Chrome or Firefox's network stack to make upstream requests. The extension
+does not open the client-facing proxy socket; the native host does not make the upstream
 `fetch()` itself.
 
 ## End-to-end request flow
@@ -12,9 +12,9 @@ client-facing proxy socket; the native host does not make the upstream
 Local app
   -> TCP listener on 127.0.0.1:8765
   -> protocol detection and handler in native-host/
-  -> request message over Chrome Native Messaging
-  -> extension/background.js
-  -> Chrome fetch() or WebSocket API
+  -> request message over browser Native Messaging
+  -> extension/chrome/background.js or extension/firefox/background.js
+  -> Chrome or Firefox fetch() or WebSocket API
   -> response message(s) over Native Messaging
   -> native host relays bytes to the local app
 ```
@@ -25,7 +25,7 @@ dispatcher. `native-host/core/dispatcher.js` accepts sockets and calls
 traffic. The dispatcher wires the selected protocol handler to shared relay
 functions. HTTP request IDs correlate the response with the waiting local
 connection. Large messages are split and reassembled by matching helpers in
-`native-host/chunking.js` and `extension/background.js`.
+`native-host/chunking.js` and both browser background scripts.
 
 ## Protocol handling
 
@@ -49,9 +49,9 @@ to choose where a change belongs.
 ## Trust and privacy boundaries
 
 The listener binds to loopback, and the extension communicates with the host
-through Chrome Native Messaging. The generated CA private key is sensitive:
+through browser Native Messaging. The generated CA private key is sensitive:
 never commit, share, or log it. A client configured to trust this CA will
-accept certificates signed by it; HTTPS traffic proxied through Chrome Tunnel
+accept certificates signed by it; HTTPS traffic proxied through Browser Tunnel
 is decrypted by the local host before being relayed.
 
 `native-host/failure-logger.js` records failures rather than successful
@@ -59,7 +59,7 @@ requests, but a failed-request entry can still include a URL, hostname, and
 error detail. Treat logs as private and redact them before sharing.
 
 When changing request handling, keep data flow limited to the destination
-requested by the user and the Chrome relay required by the design. Do not add
+requested by the user and the selected browser relay required by the design. Do not add
 telemetry or unrelated external endpoints.
 
 For security reports, use the private process in [SECURITY.md](../../SECURITY.md).

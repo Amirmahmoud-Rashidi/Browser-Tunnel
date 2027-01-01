@@ -8,6 +8,9 @@
   native-messaging host end to end. The syntax, unit, and local integration
   test suites can also run on supported Node.js environments without
   registering the host in Chrome.
+- Firefox desktop on Windows is needed to validate the Firefox
+  package and registration path; browser-level Firefox testing is not currently
+  automated.
 
 ## Get the code ready
 
@@ -47,10 +50,12 @@ change fixes.
 - [Code guide](Code-Guide.md): detailed responsibilities and a map from
   common changes to source files and tests.
 - [Architecture](Architecture.md): request flow and trust boundaries.
-- `extension/background.js`: Chrome service worker, upstream `fetch()`,
-  WebSocket sessions, timeouts, and native-message handling.
+- `extension/chrome/background.js` and `extension/firefox/background.js`:
+  browser-specific background scripts, upstream `fetch()`, WebSocket session
+  coordination, timeouts, and native-message handling. Chrome opens WebSockets
+  in `extension/chrome/ws-offscreen.js` so header rules apply.
 - `native-host/host.js` and `native-host/native-messaging.js`: host startup and
-  Chrome's length-prefixed JSON message protocol.
+  the browser's length-prefixed JSON message protocol.
 - `native-host/core/`: socket dispatch, protocol sniffing, request/response
   relay, header handling, and CORS helpers.
 - `native-host/protocols/`: HTTP, HTTPS/TLS, SOCKS5, WebSocket, and PAC handlers.
@@ -75,7 +80,7 @@ change fixes.
 For example, a change to SOCKS5 greeting parsing belongs first in
 `native-host/protocols/socks5/parser.js` and its parser/handshake tests; a
 change to native message framing belongs in both `native-host/chunking.js`
-and the matching helpers in `extension/background.js`.
+and the matching helpers in both browser background scripts.
 
 ## Troubleshooting during development
 
@@ -87,3 +92,5 @@ and the matching helpers in `extension/background.js`.
   connection and fetch errors.
 - Confirm Chrome was fully restarted after native-host registration and that
   the extension ID in the native host manifest matches the unpacked extension.
+- For Firefox development setup and its current validation limits, see
+  [Firefox guide](Firefox.md).

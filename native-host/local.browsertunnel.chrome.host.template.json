@@ -1,0 +1,7 @@
+{
+  "name": "com.rashidi.browsertunnel",
+  "description": "Browser Tunnel native messaging host for Chrome",
+  "path": "",
+  "type": "stdio",
+  "allowed_origins": []
+}

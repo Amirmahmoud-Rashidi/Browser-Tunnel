@@ -1,4 +1,4 @@
-// background.js — chrometunnel bridge (Manifest V3 service worker)
+// background.js — browsertunnel bridge (Manifest V3 service worker)
 //
 // Response streaming protocol sent to the native host:
 //   { id, stream: "start", status, statusText, headers }
@@ -10,9 +10,10 @@
 // Queue time is independent. There is no total response lifetime limit: after
 // the first body chunk, only a lack of new data can expire the body timer.
 
-const NATIVE_HOST_NAME = "local.chrometunnel.host";
-const SESSION_KEY_CONNECTED = "chrometunnel_connected";
-const SETTINGS_KEY = "chrometunnel_settings";
+const NATIVE_HOST_NAME = "com.rashidi.browsertunnel";
+const extensionApi = chrome;
+const SESSION_KEY_CONNECTED = "browsertunnel_connected";
+const SETTINGS_KEY = "browsertunnel_settings";
 const DEFAULT_SETTINGS = Object.freeze({ listening: true, route: "chrome", port: 8765 });
 const DEFAULT_TIMEOUTS = Object.freeze({
   queue: 45000, normalHeaders: 45000, normalFirst: 45000, normalIdle: 45000,
@@ -120,19 +121,20 @@ function withoutHeader(headers, name) {
   );
 }
 
-// fetch() drops the forbidden `cookie` request header and WebSocket has no header API,
-// so the client's Cookie is set by a session DNR rule. The rule covers only this
-// extension's request to one URL and type, and is removed once the request has left
-// the browser. Requests with the same URL and cookie share it.
+// fetch() drops the forbidden `cookie` request header, so a scoped session rule
+// supplies it. Requests with the same URL and cookie share the rule.
 const cookieRules = new Map(); // "type url" -> rule
 let nextCookieRuleId = 1;
 
 // Rules left by a previous service worker must not keep injecting cookies.
-const sessionRulesReset = chrome.declarativeNetRequest.getSessionRules()
-  .then((rules) => chrome.declarativeNetRequest.updateSessionRules({
+const sessionRulesReset = extensionApi.declarativeNetRequest.getSessionRules()
+  .then((rules) => extensionApi.declarativeNetRequest.updateSessionRules({
     removeRuleIds: rules.map((rule) => rule.id),
   }))
-  .catch((err) => console.warn("Could not clear stale cookie rules:", err));
+  .catch((err) => {
+    console.warn("Could not clear stale session rules:", err);
+    return err;
+  });
 
 // DNR rules match by pattern, so one rule per URL keeps differing cookies on one host independent.
 function exactUrlFilter(href) {
@@ -165,7 +167,7 @@ async function acquireCookieRule(url, cookie, resourceType) {
   cookieRules.set(key, rule);
   rule.ready = (async () => {
     await sessionRulesReset;
-    await chrome.declarativeNetRequest.updateSessionRules({
+    await extensionApi.declarativeNetRequest.updateSessionRules({
       addRules: [{
         id,
         priority: 1,
@@ -175,7 +177,7 @@ async function acquireCookieRule(url, cookie, resourceType) {
         },
         condition: {
           regexFilter: exactUrlFilter(href),
-          initiatorDomains: [chrome.runtime.id],
+          initiatorDomains: [new URL(extensionApi.runtime.getURL("")).hostname],
           resourceTypes: [resourceType],
         },
       }],
@@ -196,7 +198,7 @@ async function releaseCookieRule(rule) {
   if (rule.count > 0) return;
   if (cookieRules.get(rule.key) === rule) cookieRules.delete(rule.key);
   try {
-    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [rule.id] });
+    await extensionApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: [rule.id] });
   } finally {
     rule.done();
   }
@@ -205,7 +207,8 @@ async function releaseCookieRule(rule) {
 // Set-Cookie is hidden from fetch() and WebSocket, so webRequest reads it for this
 // extension's requests. A call is matched to its request by method and URL the first
 // time webRequest reports it; two identical requests in flight could swap cookies.
-const EXTENSION_ORIGIN = `chrome-extension://${chrome.runtime.id}`;
+const extensionBaseUrl = new URL(extensionApi.runtime.getURL(""));
+const EXTENSION_ORIGIN = `${extensionBaseUrl.protocol}//${extensionBaseUrl.host}`;
 const EXTENSION_REQUEST_FILTER = { urls: ["<all_urls>"], types: ["xmlhttprequest", "websocket", "other"] };
 const pendingCaptures = [];
 const capturesByRequest = new Map(); // webRequest requestId -> capture
@@ -243,7 +246,7 @@ async function collectSetCookies(capture, waitMs) {
   return [...capture.cookies];
 }
 
-chrome.webRequest.onBeforeRequest.addListener((details) => {
+extensionApi.webRequest.onBeforeRequest.addListener((details) => {
   if (details.initiator !== EXTENSION_ORIGIN) return;
   const key = `${details.method} ${details.url}`;
   const capture = pendingCaptures.find((c) => c.requestId === null && c.key === key);
@@ -253,7 +256,7 @@ chrome.webRequest.onBeforeRequest.addListener((details) => {
 }, EXTENSION_REQUEST_FILTER);
 
 // Redirect hops share one requestId, so the Set-Cookie of every hop is kept.
-chrome.webRequest.onHeadersReceived.addListener((details) => {
+extensionApi.webRequest.onHeadersReceived.addListener((details) => {
   const capture = capturesByRequest.get(details.requestId);
   if (!capture) return;
   for (const { name, value } of details.responseHeaders || []) {
@@ -364,6 +367,102 @@ function drainFetchQueue() {
 // the upstream server are forwarded to the native host as
 // { id, wsMessage, isBinary }. Upstream close becomes { id, wsClose }.
 const wsSessions = new Map();
+const wsHandshakeTails = new Map();
+const wsBlockedUrls = new Set();
+let creatingWsDocument = null;
+const wsManagedHeaders = new Set([
+  "host", "connection", "upgrade", "content-length", "transfer-encoding",
+  "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate",
+  "te", "trailer", "trailers",
+]);
+
+function reserveWsHandshake(href) {
+  const previous = wsHandshakeTails.get(href);
+  let release;
+  const done = new Promise((resolve) => { release = resolve; });
+  wsHandshakeTails.set(href, done);
+  return {
+    previous,
+    release() {
+      if (wsHandshakeTails.get(href) === done) wsHandshakeTails.delete(href);
+      release();
+    },
+  };
+}
+
+function webSocketRequestHeaders(headers) {
+  return Object.entries(headers).flatMap(([name, value]) => {
+    const lower = name.toLowerCase();
+    if (wsManagedHeaders.has(lower) || lower.startsWith("sec-")) return [];
+    return [{ header: lower, operation: "set", value: String(value) }];
+  });
+}
+
+async function ensureWsDocument() {
+  if (!creatingWsDocument) {
+    creatingWsDocument = (async () => {
+      const documentUrl = extensionApi.runtime.getURL("ws-offscreen.html");
+      const exists = extensionApi.runtime.getContexts
+        ? (await extensionApi.runtime.getContexts({
+          contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [documentUrl],
+        })).length > 0
+        : (await clients.matchAll()).some((client) => client.url === documentUrl);
+      if (!exists) {
+        await extensionApi.offscreen.createDocument({
+          url: "ws-offscreen.html",
+          reasons: ["BLOBS"],
+          justification: "Read binary WebSocket Blob messages in the background.",
+        });
+      }
+    })().finally(() => { creatingWsDocument = null; });
+  }
+  await creatingWsDocument;
+}
+
+// DNR does not modify WebSocket handshakes initiated by a service worker.
+// The offscreen document opens the socket and relays its events through a port.
+class OffscreenWebSocket {
+  constructor(url, protocols) {
+    this.readyState = WebSocket.CONNECTING;
+    this.protocol = "";
+    this.port = extensionApi.runtime.connect({ name: "browsertunnel-websocket" });
+    this.port.onMessage.addListener((message) => {
+      if (message.kind === "open") {
+        this.readyState = WebSocket.OPEN;
+        this.protocol = message.protocol;
+        if (this.onopen) this.onopen();
+      } else if (message.kind === "message") {
+        const data = message.isBinary ? base64ToUint8Array(message.data).buffer : message.data;
+        if (this.onmessage) this.onmessage({ data });
+      } else if (message.kind === "error") {
+        if (this.onerror) this.onerror({ message: message.message });
+      } else if (message.kind === "close") {
+        this.readyState = WebSocket.CLOSED;
+        if (this.onclose) this.onclose({ code: message.code, reason: message.reason });
+        this.port.disconnect();
+      }
+    });
+    this.port.onDisconnect.addListener(() => {
+      if (this.readyState === WebSocket.CLOSED) return;
+      this.readyState = WebSocket.CLOSED;
+      if (this.onerror) this.onerror({ message: "WebSocket background document disconnected." });
+      if (this.onclose) this.onclose({ code: 1006, reason: "" });
+    });
+    this.port.postMessage({ kind: "open", url, protocols });
+  }
+
+  send(data) {
+    const isBinary = typeof data !== "string";
+    this.port.postMessage({
+      kind: "send", isBinary, data: isBinary ? uint8ArrayToBase64(data) : data,
+    });
+  }
+
+  close(code, reason) {
+    this.readyState = WebSocket.CLOSING;
+    this.port.postMessage({ kind: "close", code, reason });
+  }
+}
 
 function closeBrowserSocket(ws, { code, reason } = {}) {
   const legalCode = Number.isInteger(code) && (code === 1000 || (code >= 3000 && code <= 4999)) ? code : 1000;
@@ -375,7 +474,7 @@ function closeBrowserSocket(ws, { code, reason } = {}) {
   }
   try { ws.close(legalCode, text); }
   catch (err) {
-    try { ws.close(); } catch { console.error("[chrometunnel] ws close failed:", err); }
+    try { ws.close(); } catch { console.error("[browsertunnel] ws close failed:", err); }
   }
 }
 
@@ -410,35 +509,78 @@ async function handleWebSocketOpen(message) {
     return;
   }
 
-  // Registered before any await, so a client close during Cookie setup still reaches the socket.
-  const session = { ws: null, closeOnOpen: null, releaseCookie: null };
+  // Serialize all same-URL handshakes, including those without custom headers.
+  const session = { ws: null, cancelled: false };
   wsSessions.set(id, session);
-  const capture = beginCapture("GET", parsed.href);
+  const lock = reserveWsHandshake(parsed.href);
+  let capture = null;
+  let ruleId = null;
+  let cleanup;
   const endHandshake = () => {
-    const release = session.releaseCookie;
-    session.releaseCookie = null;
-    if (release) release();
-    endCapture(capture);
+    if (cleanup) return cleanup;
+    if (capture) endCapture(capture);
+    cleanup = (async () => {
+      try {
+        if (ruleId !== null) {
+          await extensionApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
+        }
+      } catch {
+        wsBlockedUrls.add(parsed.href);
+        console.error("[browsertunnel] failed to remove WebSocket header rule");
+        if (wsSessions.has(id)) {
+          sendToNative({ id, wsError: "Failed to remove WebSocket header rule." });
+          wsSessions.delete(id);
+          if (session.ws) closeBrowserSocket(session.ws);
+        }
+      } finally {
+        lock.release();
+      }
+    })();
+    return cleanup;
   };
 
-  const cookie = getHeader(headers, "cookie");
-  if (cookie) {
-    try {
-      const rule = await acquireCookieRule(url, cookie, "websocket");
-      session.releaseCookie = () => releaseCookieRule(rule).catch(() => {});
-    } catch (err) {
-      endHandshake();
-      wsSessions.delete(id);
-      sendToNative({
-        id,
-        wsError: `Failed to set WebSocket cookie: ${err && err.message ? err.message : err}`,
-      });
+  try {
+    if (lock.previous) await lock.previous;
+    const resetError = await sessionRulesReset;
+    if (resetError || wsBlockedUrls.has(parsed.href)) throw new Error("Session rules are unavailable");
+    if (session.cancelled) {
+      await endHandshake();
       return;
     }
+    const requestHeaders = webSocketRequestHeaders(headers);
+    if (requestHeaders.length) {
+      ruleId = nextCookieRuleId++;
+      await extensionApi.declarativeNetRequest.updateSessionRules({
+        addRules: [{
+          id: ruleId,
+          priority: 1,
+          action: { type: "modifyHeaders", requestHeaders },
+          condition: {
+            regexFilter: exactUrlFilter(parsed.href),
+            isUrlFilterCaseSensitive: true,
+            initiatorDomains: [new URL(extensionApi.runtime.getURL("")).hostname],
+            resourceTypes: ["websocket"],
+          },
+        }],
+      });
+    }
+    await ensureWsDocument();
+    if (session.cancelled) {
+      await endHandshake();
+      return;
+    }
+  } catch {
+    await endHandshake();
+    if (wsSessions.has(id)) {
+      wsSessions.delete(id);
+      sendToNative({ id, wsError: "Failed to prepare WebSocket handshake." });
+    }
+    return;
   }
 
+  capture = beginCapture("GET", parsed.href);
   // Pass through subprotocols if the client sent one.
-  const subprotocols = headers["sec-websocket-protocol"];
+  const subprotocols = getHeader(headers, "sec-websocket-protocol");
   let ws;
   try {
     if (subprotocols) {
@@ -448,9 +590,9 @@ async function handleWebSocketOpen(message) {
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      ws = new WebSocket(url, list.length > 0 ? list : undefined);
+      ws = new OffscreenWebSocket(url, list.length > 0 ? list : undefined);
     } else {
-      ws = new WebSocket(url);
+      ws = new OffscreenWebSocket(url);
     }
   } catch (err) {
     endHandshake();
@@ -479,14 +621,6 @@ async function handleWebSocketOpen(message) {
     const acceptedHeaders = ws.protocol ? { "sec-websocket-protocol": ws.protocol } : {};
     if (setCookies.length > 0) acceptedHeaders["set-cookie"] = setCookies;
     sendToNative({ id, wsAccepted: true, headers: acceptedHeaders });
-    if (session.closeOnOpen) {
-      try {
-        closeBrowserSocket(ws, session.closeOnOpen);
-      } catch (err) {
-        console.error("[chrometunnel] deferred ws close failed for", id, err);
-      }
-      session.closeOnOpen = null;
-    }
   };
 
   ws.onmessage = (event) => {
@@ -513,7 +647,7 @@ async function handleWebSocketOpen(message) {
           });
         })
         .catch((err) => {
-          console.error("[chrometunnel] ws blob read failed for", id, err);
+          console.error("[browsertunnel] ws blob read failed for", id, err);
         });
       return;
     } else {
@@ -552,13 +686,13 @@ async function handleWebSocketOpen(message) {
 }
 
 // ---- Keep-alive -----------------------------------------------------------
-const KEEP_ALIVE_ALARM = "chrometunnel-keep-alive";
-chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener((alarm) => {
+const KEEP_ALIVE_ALARM = "browsertunnel-keep-alive";
+extensionApi.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 1 });
+extensionApi.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEP_ALIVE_ALARM) ensureConnected();
 });
-chrome.runtime.onStartup.addListener(ensureConnected);
-chrome.runtime.onInstalled.addListener(ensureConnected);
+extensionApi.runtime.onStartup.addListener(ensureConnected);
+extensionApi.runtime.onInstalled.addListener(ensureConnected);
 
 // ---- Settings and popup ---------------------------------------------------
 function isValidPort(value) {
@@ -574,7 +708,7 @@ function validTimeouts(value) {
 }
 
 async function loadSettings() {
-  const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] || {};
+  const stored = (await extensionApi.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] || {};
   return {
     listening: typeof stored.listening === "boolean" ? stored.listening : DEFAULT_SETTINGS.listening,
     route: ROUTES.has(stored.route) ? stored.route : DEFAULT_SETTINGS.route,
@@ -587,7 +721,7 @@ async function loadSettings() {
 
 const settingsReady = loadSettings().then((settings) => {
   operationalSettings = settings;
-  chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: settings.timeouts.alarm / 60000 });
+  extensionApi.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: settings.timeouts.alarm / 60000 });
 });
 
 function sendControl(message) {
@@ -596,7 +730,7 @@ function sendControl(message) {
     port.postMessage(message);
     return true;
   } catch (err) {
-    console.error("[chrometunnel] control send failed:", err);
+    console.error("[browsertunnel] control send failed:", err);
     return false;
   }
 }
@@ -634,7 +768,7 @@ function handleControlReply(message) {
 async function sendSettingsToHost() {
   const settings = await loadSettings();
   operationalSettings = settings;
-  chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: settings.timeouts.alarm / 60000 });
+  extensionApi.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: settings.timeouts.alarm / 60000 });
   sendControl({ control: "setSettings", ...settings });
 }
 
@@ -664,14 +798,14 @@ async function handlePopupMessage(message) {
       next.timeouts = { ...message.timeouts };
     }
     if (message.language !== undefined && Object.keys(message).every((key) => key === "type" || key === "language")) {
-      await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+      await extensionApi.storage.local.set({ [SETTINGS_KEY]: next });
       return currentState();
     }
     const reply = await askHost("setSettings", next);
     if (!reply.ok) return { ...(await currentState()), error: reply.error };
-    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    await extensionApi.storage.local.set({ [SETTINGS_KEY]: next });
     operationalSettings = next;
-    chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: next.timeouts.alarm / 60000 });
+    extensionApi.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: next.timeouts.alarm / 60000 });
     drainFetchQueue();
     hostState = reply.state || hostState;
     hostError = null;
@@ -696,7 +830,7 @@ async function handlePopupMessage(message) {
 }
 
 let settingsChanges = Promise.resolve();
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+extensionApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const request = message || {};
   const result = request.type === "setSettings"
     ? settingsChanges.then(() => handlePopupMessage(request))
@@ -723,28 +857,28 @@ async function ensureConnected() {
 
 function connect() {
   try {
-    port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    port = extensionApi.runtime.connectNative(NATIVE_HOST_NAME);
   } catch (err) {
-    console.error("[chrometunnel] connectNative threw:", err);
+    console.error("[browsertunnel] connectNative threw:", err);
     port = null;
     return;
   }
 
-  chrome.storage.session.set({ [SESSION_KEY_CONNECTED]: true });
+  extensionApi.storage.session.set({ [SESSION_KEY_CONNECTED]: true });
   port.onMessage.addListener(handleNativeMessage);
   port.onDisconnect.addListener(() => {
-    const err = chrome.runtime.lastError;
+    const err = extensionApi.runtime.lastError;
     console.warn(
-      "[chrometunnel] native port disconnected",
+      "[browsertunnel] native port disconnected",
       err ? err.message : ""
     );
     port = null;
     hostState = null;
-    chrome.storage.session.set({ [SESSION_KEY_CONNECTED]: false });
+    extensionApi.storage.session.set({ [SESSION_KEY_CONNECTED]: false });
     setTimeout(ensureConnected, operationalSettings.timeouts.reconnect);
   });
 
-  console.log("[chrometunnel] connected to native host:", NATIVE_HOST_NAME);
+  console.log("[browsertunnel] connected to native host:", NATIVE_HOST_NAME);
   flushPendingResponses();
   sendSettingsToHost();
 }
@@ -752,7 +886,7 @@ function connect() {
 function flushPendingResponses() {
   if (pendingResponses.length === 0 && pendingFailures.size === 0) return;
   console.log(
-    `[chrometunnel] flushing ${pendingResponses.length} buffered response(s) after reconnect`
+    `[browsertunnel] flushing ${pendingResponses.length} buffered response(s) after reconnect`
   );
   const toSend = pendingResponses.splice(0, pendingResponses.length);
   for (const [id, error] of pendingFailures) toSend.push({ id, stream: "error", error });
@@ -763,7 +897,7 @@ function flushPendingResponses() {
 // ---- Message handling -----------------------------------------------------
 async function handleNativeMessage(message) {
   if (!message || typeof message !== "object") {
-    console.warn("[chrometunnel] ignoring malformed message:", message);
+    console.warn("[browsertunnel] ignoring malformed message:", message);
     return;
   }
 
@@ -808,7 +942,7 @@ async function handleNativeMessage(message) {
           session.ws.send(isBinary ? bytes : new TextDecoder().decode(bytes));
         }
       } catch (err) {
-        console.error("[chrometunnel] ws send failed for", id, err);
+        console.error("[browsertunnel] ws send failed for", id, err);
       }
     }
     return;
@@ -818,17 +952,14 @@ async function handleNativeMessage(message) {
     const session = wsSessions.get(id);
     const { code, reason } = message.wsClose || {};
     try {
-      if (session.ws && session.ws.readyState === WebSocket.OPEN) {
+      if (session.ws && (session.ws.readyState === WebSocket.OPEN || session.ws.readyState === WebSocket.CONNECTING)) {
         closeBrowserSocket(session.ws, { code, reason });
-      } else if (!session.ws || session.ws.readyState === WebSocket.CONNECTING) {
-        // Applied on open, or once the WebSocket is created after Cookie setup.
-        session.closeOnOpen = {
-          code: typeof code === "number" ? code : 1000,
-          reason: typeof reason === "string" ? reason : "",
-        };
+      } else if (!session.ws) {
+        session.cancelled = true;
+        wsSessions.delete(id);
       }
     } catch (err) {
-      console.error("[chrometunnel] ws close failed for", id, err);
+      console.error("[browsertunnel] ws close failed for", id, err);
     }
     return;
   }
@@ -1002,7 +1133,7 @@ async function handleNativeMessage(message) {
           ? err.message
           : String(err)} (${timing})`;
 
-      console.error("[chrometunnel] fetch failed for", url, errorMessage);
+      console.error("[browsertunnel] fetch failed for", url, errorMessage);
 
       if (streamStarted) {
         sendToNative({ id, stream: "error", error: errorMessage });
@@ -1056,14 +1187,14 @@ function failOfflineResponse(id) {
     if (pendingResponses[i].id === id) pendingResponses.splice(i, 1);
   }
   pendingFailures.set(id, "Response failed: native port was disconnected and the extension buffer was full.");
-  console.error("[chrometunnel] pending response buffer full, failing request:", id);
+  console.error("[browsertunnel] pending response buffer full, failing request:", id);
   handleFlowControl(id, "cancel");
 }
 
 function sendToNative(message) {
   if (!port) {
     console.warn(
-      "[chrometunnel] native port not connected, buffering response:",
+      "[browsertunnel] native port not connected, buffering response:",
       message.id
     );
     bufferPendingMessage(message);
@@ -1074,7 +1205,7 @@ function sendToNative(message) {
   try {
     for (const part of splitNativeMessage(message, "ext", nativeByteLength)) port.postMessage(part);
   } catch (err) {
-    console.error("[chrometunnel] native send failed:", err);
+    console.error("[browsertunnel] native send failed:", err);
     // Keep retry buffering bounded by the same individual-message budget.
     if (nativeByteLength(JSON.stringify(message)) <= MAX_MESSAGE_BYTES) bufferPendingMessage(message);
   }

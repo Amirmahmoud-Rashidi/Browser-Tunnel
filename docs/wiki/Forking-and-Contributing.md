@@ -9,14 +9,14 @@ submit a pull request for review.
 2. Clone your fork and enter the checkout:
 
    ```sh
-   git clone https://github.com/<your-account>/Chrome-Tunnel.git
-   cd Chrome-Tunnel
+   git clone https://github.com/<your-account>/Browser-Tunnel.git
+   cd Browser-Tunnel
    ```
 
 3. Optionally add the source repository as `upstream` so you can sync changes:
 
    ```sh
-   git remote add upstream https://github.com/Amirmahmoud-Rashidi/Chrome-Tunnel.git
+   git remote add upstream https://github.com/Amirmahmoud-Rashidi/Browser-Tunnel.git
    git fetch upstream
    ```
 

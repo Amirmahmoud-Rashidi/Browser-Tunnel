@@ -17,10 +17,11 @@ design and trust boundaries, see [Architecture](Architecture.md).
    tracks the pending request, and sends the job to the extension. It matches
    later response messages by ID and applies inactivity timeouts.
 6. `native-host/native-messaging.js` transports length-prefixed JSON between
-   Chrome and Node. If a message is too large, `native-host/chunking.js` splits
+   the browser and Node. If a message is too large, `native-host/chunking.js` splits
    it into bounded parts.
-7. `extension/background.js` checks the message, queues work under its
-   concurrency limit, calls Chrome's `fetch()`, and sends response headers,
+7. `extension/chrome/background.js` or `extension/firefox/background.js`
+   checks the message, queues work under its
+   concurrency limit, calls the browser's `fetch()`, and sends response headers,
    body chunks, completion, or an error back to the host.
 8. The relay resolves the waiting handler, which writes the status, headers,
    and response body to the local client.
@@ -34,9 +35,10 @@ HTTP response path.
 
 | Path | Responsibility | Start here when... |
 | --- | --- | --- |
-| `extension/background.js` | MV3 service worker; native connection, HTTP `fetch()`, streaming, queue/timeouts, and upstream WebSockets | Chrome behavior, fetch/stream errors, service-worker reconnects, or extension-side limits change |
+| `extension/chrome/` | Chrome extension and MV3 service worker | Chrome browser behavior or interface changes |
+| `extension/firefox/` | Firefox extension and MV3 background script | Firefox browser behavior or interface changes |
 | `native-host/host.js` | Process startup, dispatcher wiring, host error logging, and native-message routing | Startup, registration, process lifecycle, or top-level wiring changes |
-| `native-host/native-messaging.js` | Four-byte little-endian length prefix, JSON parsing, stdin/stdout | Chrome-to-host message framing or broken-pipe behavior changes |
+| `native-host/native-messaging.js` | Four-byte little-endian length prefix, JSON parsing, stdin/stdout | Browser-to-host message framing or broken-pipe behavior changes |
 | `native-host/chunking.js` | Splitting/reassembly and bounds for messages larger than the native-message budget | Large request/response bodies or chunk limits change |
 | `native-host/core/dispatcher.js` | Local listener, protocol-handler wiring, WebSocket target routing, listen retries | A new connection path or handler registration is needed |
 | `native-host/core/sniffer.js` | Selects SOCKS5 versus HTTP-family handling from initial socket bytes | Initial protocol detection or socket handoff changes |
@@ -48,7 +50,8 @@ HTTP response path.
 | `native-host/protocols/ws/` | Upgrade handshake, frame parsing/encoding, and bidirectional session lifecycle | WebSocket frames, close handling, or upgrade behavior changes |
 | `native-host/protocols/pac/` | PAC/WPAD script generation and local responses | Proxy auto-configuration or fallback routing changes |
 | `native-host/failure-logger.js` | Writes failed request details to `requests-failed.log` | Failure classification or diagnostics change |
-| `native-host/install.ps1` | Fills the local manifest and registers the native host on Windows | Developer installation or Chrome native-host registration changes |
+| `native-host/install-chrome.ps1` | Fills the Chrome manifest and registers the native host on Windows | Chrome native-host registration changes |
+| `native-host/install-firefox.ps1` | Registers or removes the Firefox native host for the current Windows user | Firefox host registration or safe removal changes |
 | `tests/` | Unit, local integration, and regression coverage | Any behavior changes; see the test map below |
 
 ## How to choose where a change belongs
@@ -57,14 +60,14 @@ HTTP response path.
 - **Shared request/response mechanics:** look in `native-host/core/` before
   adding logic to a protocol. The relay and header helpers are used across
   protocols.
-- **Browser networking:** change `extension/background.js`; the native host
-  still owns the client-facing protocol and response framing.
+- **Browser networking:** change the relevant browser's `background.js`; the
+  native host still owns the client-facing protocol and response framing.
 - **A new local connection type:** add a protocol handler and wire it through
   `core/dispatcher.js`. If its initial bytes are not HTTP or SOCKS5, update
   `core/sniffer.js` as well. A new folder by itself does not make the
   dispatcher recognize a protocol.
 - **Large-message framing:** keep `native-host/chunking.js` and the equivalent
-  implementation in `extension/background.js` in sync, including limits and
+  implementations in both extension backgrounds in sync, including limits and
   malformed/duplicate chunk behavior.
 - **Logging:** remember that URLs and error messages can include private
   details. Keep logging failure-focused and do not add request bodies,

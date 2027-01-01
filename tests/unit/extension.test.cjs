@@ -160,7 +160,7 @@ test('large binary base64 encode/decode roundtrip crosses apply argument boundar
 test('disconnected native port reconnects on timer', async () => {
   const e = await extension(); assert.equal(e.connects, 1);
   await e.port.onDisconnect.emit(); e.time.advance(2000); await flush();
-  assert.equal(e.connects, 2); assert.equal(e.storage.chrometunnel_connected, true);
+  assert.equal(e.connects, 2); assert.equal(e.storage.browsertunnel_connected, true);
 });
 test('WS rejects invalid schemes before constructing an upstream socket', async () => {
   const e = await extension({ WebSocket: FakeWebSocket });
@@ -170,12 +170,16 @@ test('WS rejects invalid schemes before constructing an upstream socket', async 
 test('WS text and binary messages relay; normal close clears extension session', async () => {
   const e = await extension({ WebSocket: FakeWebSocket });
   await e.port.onMessage.emit({ id: 'ws', kind: 'ws-open', url: 'wss://example.test', headers: { 'sec-websocket-protocol': 'chat, json' } });
+  await flush();
   const ws = FakeWebSocket.instances.at(-1); ws.open();
+  await flush();
   assert.deepEqual(Array.from(ws.protocols), ['chat', 'json']);
   await e.port.onMessage.emit({ id: 'ws', wsSend: { payload: Buffer.from('سلام').toString('base64') } });
   assert.equal(ws.sent[0], 'سلام');
-  ws.onmessage({ data: new Uint8Array([0, 255]).buffer });
+  ws.onmessage({ data: new Blob([new Uint8Array([0, 255])]) });
+  await flush();
   assert.equal(e.sent.at(-1).wsMessage, 'AP8='); assert.equal(e.sent.at(-1).isBinary, true);
   await e.port.onMessage.emit({ id: 'ws', wsClose: { code: 1000, reason: 'done' } });
+  await flush();
   assert.equal(e.get('wsSessions.size'), 0);
 });

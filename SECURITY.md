@@ -1,6 +1,6 @@
 # Security Policy
 
-Chrome Tunnel runs a local proxy and, for HTTPS requests, terminates TLS using
+Browser Tunnel runs a local proxy and, for HTTPS requests, terminates TLS using
 a locally generated certificate authority. Security reports are welcome and
 should be handled privately.
 

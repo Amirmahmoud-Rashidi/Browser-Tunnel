@@ -1,7 +1,7 @@
 {
-  "name": "native-host",
-  "version": "2.4",
-  "description": "",
+  "name": "browser-tunnel-native-host",
+  "version": "2.5",
+  "description": "Native messaging host for Browser Tunnel",
   "main": "host.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"

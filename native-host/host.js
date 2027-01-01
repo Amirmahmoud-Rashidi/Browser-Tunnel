@@ -2,7 +2,7 @@
 // host.js — native messaging + local request dispatcher.
 //
 // Two jobs running in this one process:
-//   1. Native messaging host (native-messaging.js) — talks to the Chrome
+//   1. Native Messaging host (native-messaging.js) — talks to the browser
 //      extension over stdin/stdout.
 //   2. Dispatcher (core/dispatcher.js) — listens on 127.0.0.1:PORT for
 //      curl/git/npm/pip/VS Code, classifies each incoming request, and
@@ -16,14 +16,14 @@
 // The {ping: true} test message from step 1 still works, for regression
 // testing the native-messaging link on its own.
 //
-// Manual test for THIS step (after loading extension + running install.ps1):
+// Manual test (after loading an extension + registering its native host):
 //   curl -x http://127.0.0.1:8765 https://example.com
 //
 // PORT can be overridden: PROXY_PORT=9999 node host.js
 //
-// IMPORTANT — logging: when Chrome launches this process via native
+// IMPORTANT — logging: when the browser launches this process via native
 // messaging, its stdout/stdin are the binary-framed channel to the
-// extension and stderr is invisible (Chrome doesn't show it anywhere).
+// extension and stderr is invisible to the browser UI.
 // So any crash here is otherwise silent — the extension just sees
 // "Native host has exited" with no explanation. To make debugging
 // possible, every startup error and uncaught exception is also written
@@ -50,7 +50,7 @@ process.on("uncaughtException", (err) => {
 
 const PORT = parseInt(process.env.PROXY_PORT || "8765", 10);
 
-// Every time Chrome (re)launches this process, proactively clean up any
+// Every time the browser re-launches this process, proactively clean up any
 // stale process still holding PORT from a previous run that didn't shut
 // down cleanly (e.g. a hard crash before the EADDRINUSE retry/backoff in
 // proxy-server.js had a chance to help). This runs BEFORE we try to

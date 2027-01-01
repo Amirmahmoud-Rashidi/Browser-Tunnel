@@ -13,7 +13,7 @@ const { getLogDir } = require('../../native-host/core/log-paths');
 const { handleControlMessage } = require('../../native-host/core/control');
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrometunnel-gui-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browsertunnel-gui-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   return dir;
 }
@@ -27,8 +27,8 @@ async function upstreamHttp(t, handler) {
 }
 
 test('log folder defaults under LOCALAPPDATA and can be overridden', () => {
-  assert.equal(getLogDir({ CHROMETUNNEL_LOG_DIR: '/custom' }), '/custom');
-  assert.equal(getLogDir({ LOCALAPPDATA: '/local' }), path.join('/local', 'chrometunnel', 'logs'));
+  assert.equal(getLogDir({ BROWSER_TUNNEL_LOG_DIR: '/custom' }), '/custom');
+  assert.equal(getLogDir({ LOCALAPPDATA: '/local' }), path.join('/local', 'BrowserTunnel', 'logs'));
 });
 
 test('failure log entries go to the requests log file in the log folder', () => {
@@ -207,7 +207,7 @@ test('popup settings are stored after the host accepts them and host state is re
   await e.port.onMessage.emit({ control: 'reply', id: e.sent.at(-1).id, ok: true, state: { listening: true, route: 'direct', port: 8765, listenError: null } });
   const reply = await saving;
   assert.equal(reply.settings.route, 'direct');
-  assert.equal(e.local.chrometunnel_settings.route, 'direct');
+  assert.equal(e.local.browsertunnel_settings.route, 'direct');
 
   const opening = ask({ type: 'openLog', name: 'requests' });
   await flush();

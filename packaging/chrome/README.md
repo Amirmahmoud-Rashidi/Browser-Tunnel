@@ -14,12 +14,12 @@ From the repository root, install the locked dependency and build the release:
 
 ```powershell
 npm ci --prefix native-host --ignore-scripts --no-audit --no-fund
-.\packaging\auto-install\build.ps1
+.\packaging\chrome\build.ps1
 ```
 
-The build output is `packaging/release/ChromeTunnel-AutoInstall/`. It contains
-`ChromeTunnel-Setup.exe` and the unpacked `extension/` directory. The generated
-release directory is ignored by Git.
+The build output is `packaging/release/BrowserTunnel-Chrome/`. It contains
+`BrowserTunnel-Chrome-Setup.exe` and the unpacked `extension/` directory. The
+generated release directory is ignored by Git.
 
 ## Build behavior
 
@@ -38,7 +38,7 @@ The setup executable serves three roles:
   process. It deliberately leaves files for the user to delete manually.
 
 After successful host registration, setup generates the small
-`ChromeTunnel-Uninstall.cmd` launcher beside itself. The launcher calls the
+`BrowserTunnel-Chrome-Uninstall.cmd` launcher beside itself. The launcher calls the
 existing setup executable with `--uninstall`; a second runtime or application
 binary is not generated. The uninstaller first instructs the user to remove the
 Chrome extension, then unregisters the host and stops its process. Files remain
@@ -49,7 +49,7 @@ for manual deletion after the uninstaller closes.
 Run the packaged smoke test after building:
 
 ```powershell
-.\packaging\release\ChromeTunnel-AutoInstall\ChromeTunnel-Setup.exe --self-test
+.\packaging\release\BrowserTunnel-Chrome\BrowserTunnel-Chrome-Setup.exe --self-test
 ```
 
 It stages an isolated copy under the temporary directory and exercises the

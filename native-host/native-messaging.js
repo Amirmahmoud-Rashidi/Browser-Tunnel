@@ -1,8 +1,7 @@
-// native-messaging.js — Chrome Native Messaging protocol implementation.
+// native-messaging.js — browser Native Messaging protocol implementation.
 //
-// Chrome's protocol: each message is a 4-byte little-endian length prefix,
-// followed by that many bytes of UTF-8 JSON. This applies both to what
-// Chrome sends us on stdin and what we send back on stdout.
+// Chrome and Firefox use a 4-byte little-endian length prefix per message,
+// followed by that many bytes of UTF-8 JSON.
 //
 // This module is a self-contained, custom implementation (not a library) —
 // there is no built-in Node API for this framing, we build it from
@@ -15,28 +14,28 @@ const HEADER_LENGTH = 4;
  *   host.onMessage(msg => { ... })
  *   host.send(msg)
  *
- * Designed to not crash if launched without Chrome's native-messaging
+ * Designed to not crash if launched without a native-messaging
  * argv (e.g. running `node host.js` by hand for testing) — reading simply
- * waits for stdin data instead of assuming Chrome-specific behavior.
+ * waits for stdin data instead of assuming browser-specific behavior.
  */
 function createNativeMessagingHost() {
   const listeners = [];
   let inputBuffer = Buffer.alloc(0);
   let stdoutBroken = false;
 
-  // A broken pipe (Chrome closed its end, e.g. because the service worker
+  // A broken pipe (the browser closed its end, e.g. because the background
   // was killed) can surface as an 'error' event on stdout asynchronously,
   // separately from any exception thrown directly by write(). Without
   // this listener, Node treats an unhandled stream error as fatal and
   // kills the whole process — which causes a crash loop: EPIPE -> process
-  // dies -> Chrome relaunches host.js -> repeats, dropping any in-flight
+  // dies -> the browser relaunches host.js -> repeats, dropping in-flight
   // responses along the way.
   process.stdout.on("error", (err) => {
     if (err && err.code === "EPIPE") {
       stdoutBroken = true;
       console.error(
-        "[native-host] stdout pipe broken (Chrome disconnected); shutting down " +
-          "cleanly so the port is free for the next instance Chrome launches."
+        "[native-host] stdout pipe broken (browser disconnected); shutting down " +
+          "cleanly so the port is free for the next host instance."
       );
       process.exit(0);
     } else {
@@ -107,8 +106,8 @@ function createNativeMessagingHost() {
   });
 
   process.stdin.on("end", () => {
-    // Chrome closes stdin when the extension disconnects/browser closes.
-    console.error("[native-host] stdin closed (Chrome disconnected).");
+    // The browser closes stdin when the extension or browser disconnects.
+    console.error("[native-host] stdin closed (browser disconnected).");
   });
 
   return { onMessage, send };
